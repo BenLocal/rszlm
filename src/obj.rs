@@ -7,7 +7,11 @@ use std::{
 
 use rszlm_sys::*;
 
-use crate::{box_to_mut_void_ptr, const_ptr_to_string, const_str_to_ptr};
+use crate::{
+    box_to_mut_void_ptr, const_ptr_to_string, const_str_to_ptr,
+    init::EnvIni,
+    media::{free_send_rtp_result_cb, on_send_rtp_result, OnSendRtpResultCallbackFn, RtpSendConType},
+};
 
 #[derive(Debug)]
 pub struct SockInfo(mk_sock_info);
@@ -126,6 +130,66 @@ impl MediaSource {
             1 => true,
             _ => false,
         }
+    }
+
+    /// 开始把本源以 ps-rtp 发往 `dst_url:dst_port`（对已注册流做 GB28181 级联转发）。
+    ///
+    /// `ssrc` 为十进制字符串；`options` 传 None 用 ZLM 默认参数。线程安全。
+    pub fn start_send_rtp<T>(
+        &self,
+        dst_url: &str,
+        dst_port: u16,
+        ssrc: &str,
+        con_type: RtpSendConType,
+        options: Option<&EnvIni>,
+        cb: T,
+    ) where
+        T: FnMut(u16, i32, String) + Send + Sync + 'static,
+    {
+        self.start_send_rtp_inner(dst_url, dst_port, ssrc, con_type, options, Box::new(cb));
+    }
+
+    fn start_send_rtp_inner(
+        &self,
+        dst_url: &str,
+        dst_port: u16,
+        ssrc: &str,
+        con_type: RtpSendConType,
+        options: Option<&EnvIni>,
+        cb: OnSendRtpResultCallbackFn,
+    ) {
+        let dst_url = const_str_to_ptr!(dst_url);
+        let ssrc = const_str_to_ptr!(ssrc);
+        unsafe {
+            match options {
+                Some(ini) => mk_media_source_start_send_rtp4(
+                    self.0,
+                    dst_url.as_ptr(),
+                    dst_port,
+                    ssrc.as_ptr(),
+                    con_type as i32,
+                    *ini.as_ref(),
+                    Some(on_send_rtp_result),
+                    box_to_mut_void_ptr!(cb),
+                    Some(free_send_rtp_result_cb),
+                ),
+                None => mk_media_source_start_send_rtp2(
+                    self.0,
+                    dst_url.as_ptr(),
+                    dst_port,
+                    ssrc.as_ptr(),
+                    con_type as i32,
+                    Some(on_send_rtp_result),
+                    box_to_mut_void_ptr!(cb),
+                    Some(free_send_rtp_result_cb),
+                ),
+            }
+        }
+    }
+
+    /// 停止本源的全部 ps-rtp 发送。返回 ZLM 是否执行成功。线程安全。
+    pub fn stop_send_rtp(&self) -> bool {
+        unsafe { mk_media_source_stop_send_rtp(self.0) != 0 }
     }
 
     pub(crate) fn inner(&self) -> mk_media_source {
