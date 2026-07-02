@@ -12,5 +12,5 @@ hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["client-legacy"] }
 http-body-util = { version = "0.1" }
 futures-util = { version = "0.3", features = ["io"] }
-once_cell = "1.8"
+once_cell = "1"
 anyhow = "1"

@@ -20,3 +20,4 @@ anyhow = "1"
 default = []
 static = ["rszlm-sys/static"]
 webrtc = ["rszlm-sys/webrtc"]
+transcode = []

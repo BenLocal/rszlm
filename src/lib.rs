@@ -7,6 +7,8 @@ pub mod player;
 pub mod pusher;
 pub mod recorder;
 pub mod server;
+#[cfg(feature = "transcode")]
+pub mod transcode;
 #[cfg(feature = "webrtc")]
 pub mod webrtc;
 
