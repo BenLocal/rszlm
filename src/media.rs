@@ -163,9 +163,6 @@ impl Media {
         unsafe { mk_media_init_complete(self.0) }
     }
 
-    /// Feeds one encoded frame (video or audio) into the media source.
-    ///
-    /// Returns `true` if the frame was accepted.
     /// 开始把本路流以 ps-rtp 发往 `dst_url:dst_port`（GB28181 级联/向上级平台发流）。
     ///
     /// `ssrc` 为十进制字符串；`options` 传 None 用 ZLM 默认参数。线程安全。
@@ -232,6 +229,9 @@ impl Media {
         }
     }
 
+    /// Feeds one encoded frame (video or audio) into the media source.
+    ///
+    /// Returns `true` if the frame was accepted.
     pub fn input_frame(&self, frame: &Frame) -> bool {
         unsafe { mk_media_input_frame(self.0, frame.as_c_ptr()) == 1 }
     }
@@ -302,7 +302,12 @@ impl Media {
     }
 
     /// 输入 yuv420p 视频帧；`planes`/`linesize` 为 Y/U/V 三平面，`cts` 为采集时间戳毫秒。
-    pub fn input_yuv(&self, planes: [&[u8]; 3], linesize: [i32; 3], cts: u64) {
+    ///
+    /// # Safety
+    /// C 侧按 `linesize` 与 init_video 配置的高度读取各平面（Y 平面
+    /// `linesize[0] × height`、U/V 平面 `linesize[1|2] × height/2` 字节），
+    /// 调用方必须保证每个平面切片至少有这么多数据，否则越界读。
+    pub unsafe fn input_yuv(&self, planes: [&[u8]; 3], linesize: [i32; 3], cts: u64) {
         let mut ptrs: [*const ::std::os::raw::c_char; 3] = [
             planes[0].as_ptr() as *const ::std::os::raw::c_char,
             planes[1].as_ptr() as *const ::std::os::raw::c_char,

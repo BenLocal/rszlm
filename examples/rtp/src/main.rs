@@ -9,14 +9,23 @@ use rszlm::{
 
 /// GB28181 RTP 收流 + 可选级联转发示例。
 ///
-/// 用法: rtp [port] [stream_id] [forward_ip:forward_port]
+/// 用法: rtp [port] [stream_id] [tcp_mode] [multiplex] [forward_ip:forward_port]
 ///   port       监听端口，0 或省略为随机
 ///   stream_id  绑定的流 id，默认 "rtp_test"
+///   tcp_mode   0 纯UDP / 1 TCP被动(默认) / 2 TCP主动
+///   multiplex  1 开启单端口多路复用(按 SSRC 区分)，默认 0
 ///   forward    可选；流注册后把它以 ps-rtp 转发到该地址（udp 主动）
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let port: u16 = args.next().map(|s| s.parse()).transpose()?.unwrap_or(0);
     let stream_id = args.next().unwrap_or_else(|| "rtp_test".to_string());
+    let tcp_mode = match args.next().as_deref() {
+        None | Some("1") => RtpServerTcpMode::Passive,
+        Some("0") => RtpServerTcpMode::Disabled,
+        Some("2") => RtpServerTcpMode::Active,
+        Some(other) => anyhow::bail!("tcp_mode 应为 0/1/2，收到 {other}"),
+    };
+    let multiplex = args.next().as_deref() == Some("1");
     let forward = args
         .next()
         .map(|s| -> anyhow::Result<(String, u16)> {
@@ -35,7 +44,8 @@ fn main() -> anyhow::Result<()> {
 
     let server = RtpServerBuilder::new(&stream_id)
         .port(port)
-        .tcp_mode(RtpServerTcpMode::Passive)
+        .tcp_mode(tcp_mode)
+        .multiplex(multiplex)
         .build();
     {
         let stream_id = stream_id.clone();

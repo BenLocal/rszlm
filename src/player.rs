@@ -270,7 +270,8 @@ impl Player {
         unsafe { mk_player_progress_pos(self.0) }
     }
 
-    /// 丢包率；`track_type` 0 视频 / 1 音频。
+    /// 丢包率，仅 rtsp 播放时有效；`track_type` 0 视频 / 1 音频。
+    /// 无对应 track 或未知时返回负值（无效）。
     pub fn loss_rate(&self, track_type: i32) -> f32 {
         unsafe { mk_player_loss_rate(self.0, track_type) }
     }
@@ -314,6 +315,8 @@ impl Drop for Player {
     }
 }
 
+// ZLM MediaPlayer 的 C API（play/pause/seek 等）内部转发到 poller 线程执行，
+// 跨线程调用安全，与 Media/ProxyPlayer 同等对待。
 unsafe impl Send for Player {}
 unsafe impl Sync for Player {}
 

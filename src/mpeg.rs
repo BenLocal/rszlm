@@ -80,4 +80,6 @@ impl Drop for MpegMuxer {
     }
 }
 
+// ZLM 内部对象可跨线程移动；但 input_frame 无内部同步，不支持并发调用，
+// 故只 Send 不 Sync。
 unsafe impl Send for MpegMuxer {}

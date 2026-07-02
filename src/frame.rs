@@ -62,6 +62,9 @@ impl Frame {
 
 impl Frame {
     /// 从 C 回调入参构造（加引用，Drop 时减引用）。
+    ///
+    /// # Safety
+    /// `ptr` 必须是有效的 mk_frame（通常为 C 回调入参），且在本调用期间保持存活。
     pub(crate) unsafe fn from_raw_ref(ptr: mk_frame) -> Self {
         Self(mk_frame_ref(ptr))
     }
@@ -232,6 +235,8 @@ impl Drop for FrameMerger {
     }
 }
 
+// ZLM 内部对象可跨线程移动；但 input/flush 复用同一存储回调，不支持并发调用，
+// 故只 Send 不 Sync。
 unsafe impl Send for FrameMerger {}
 
 pub type OnH264SplitterFrameFn = Box<dyn FnMut(&[u8]) + Send + Sync + 'static>;

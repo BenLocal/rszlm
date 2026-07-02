@@ -8,7 +8,10 @@ use std::{
 
 use crate::{
     const_ptr_to_string, const_str_to_ptr,
-    obj::{AuthInvoker, HttpBody, MediaInfo, MediaSource, Parser, RecordInfo, RtcTransport, SockInfo},
+    obj::{
+        AuthInvoker, HttpAccessPathInvoker, HttpBody, MediaInfo, MediaSource, Parser, RecordInfo,
+        RtcTransport, SockInfo,
+    },
 };
 
 pub static EVENTS: Lazy<RwLock<Event>> = Lazy::new(|| RwLock::new(Event::new()));
@@ -22,6 +25,7 @@ pub struct Event {
     on_media_play: Option<Arc<dyn Fn(MediaPlayMessage) -> anyhow::Result<()> + Sync + Send>>,
     on_media_no_reader: Option<Arc<dyn Fn(MediaNoReaderMessage) + Sync + Send>>,
     on_http_request: Option<Arc<dyn Fn(HttpRequestMessage) -> bool + Sync + Send>>,
+    on_http_access: Option<Arc<dyn Fn(HttpAccessMessage) + Sync + Send>>,
     on_http_before_access: Option<Arc<dyn Fn(HttpBeforeRequestMessage) -> String + Sync + Send>>,
     on_rtsp_get_realm: Option<Arc<dyn Fn(RtspGetRealmMessage) + Sync + Send>>,
     on_rtsp_auth: Option<Arc<dyn Fn(RtspAuthMessage) + Sync + Send>>,
@@ -106,6 +110,14 @@ impl Event {
     ) {
         self.on_http_before_access = Some(Arc::new(cb));
         self.inner.on_mk_http_before_access = Some(on_mk_http_before_access);
+        self.subscribe();
+    }
+
+    /// HTTP 文件服务器访问文件/目录鉴权事件：在回调里调
+    /// [`HttpAccessMessage::invoker`] 的 allow/deny 决定是否放行。
+    pub fn on_http_access(&mut self, cb: impl Fn(HttpAccessMessage) + Sync + Send + 'static) {
+        self.on_http_access = Some(Arc::new(cb));
+        self.inner.on_mk_http_access = Some(on_mk_http_access);
         self.subscribe();
     }
 
@@ -649,6 +661,40 @@ pub struct HttpRequestMessage {
     pub sender: SockInfo,
     pub parser: Parser,
     pub invoker: HttpResponseInvoker,
+}
+
+/// `on_http_access` 事件消息：HTTP 文件服务器收到文件/目录访问，
+/// 通过 `invoker.allow/deny` 控制访问权限。
+#[derive(Debug)]
+pub struct HttpAccessMessage {
+    pub sender: SockInfo,
+    pub parser: Parser,
+    /// 请求的文件/目录绝对路径。
+    pub path: String,
+    /// path 是否为目录。
+    pub is_dir: bool,
+    pub invoker: HttpAccessPathInvoker,
+}
+
+extern "C" fn on_mk_http_access(
+    parser: mk_parser,
+    path: *const ::std::os::raw::c_char,
+    is_dir: ::std::os::raw::c_int,
+    invoker: mk_http_access_path_invoker,
+    sender: mk_sock_info,
+) {
+    crate::ffi_guard(|| {
+        let cb = EVENTS.read().unwrap().on_http_access.clone();
+        if let Some(cb) = cb {
+            cb(HttpAccessMessage {
+                sender: sender.into(),
+                parser: parser.into(),
+                path: unsafe { const_ptr_to_string!(path) },
+                is_dir: is_dir != 0,
+                invoker: invoker.into(),
+            });
+        }
+    });
 }
 
 #[derive(Debug)]

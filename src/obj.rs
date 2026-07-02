@@ -231,7 +231,8 @@ impl MediaSource {
         unsafe { mk_media_source_get_track_loss(self.0, track.inner()) }
     }
 
-    /// 是否在录制（record_type：0 hls / 1 mp4）。
+    /// 是否在录制（record_type 对应 ZLM Recorder::type：
+    /// 0 hls / 1 mp4 / 2 hls.fmp4 / 3 fmp4 直播 / 4 ts 直播）。
     pub fn is_recording(&self, record_type: i32) -> bool {
         unsafe { mk_media_source_is_recording(self.0, record_type) != 0 }
     }
@@ -473,6 +474,9 @@ impl Track {
     }
 
     /// 从 C 回调入参构造（加引用，Drop 时减引用）。
+    ///
+    /// # Safety
+    /// `ptr` 必须是有效的 mk_track（通常为 C 回调入参），且在本调用期间保持存活。
     pub(crate) unsafe fn from_raw_ref(ptr: mk_track) -> Self {
         Self(mk_track_ref(ptr))
     }
@@ -494,12 +498,15 @@ impl Drop for Track {
     }
 }
 
+// Track 是引用计数的 shared_ptr 包装，ZLM 侧接口线程安全（add_delegate/
+// input_frame 等在 C++ 层有锁），可跨线程共享。
 unsafe impl Send for Track {}
 unsafe impl Sync for Track {}
 
 /// [`Track::add_delegate`] 返回的监听句柄。
 pub struct TrackDelegateTag(*mut ::std::os::raw::c_void);
 
+// 仅是一个不透明 tag 值，传回 del_delegate 用，跨线程传递安全。
 unsafe impl Send for TrackDelegateTag {}
 
 type OnTrackFrameOutCallbackFn = Box<dyn FnMut(Frame) + Send + Sync + 'static>;
@@ -569,6 +576,56 @@ impl Drop for AuthInvoker {
 
 impl From<mk_auth_invoker> for AuthInvoker {
     fn from(value: mk_auth_invoker) -> Self {
+        Self(value, false)
+    }
+}
+
+/// HTTP 文件访问鉴权应答器（`on_http_access` 事件用）。
+#[derive(Debug)]
+pub struct HttpAccessPathInvoker(mk_http_access_path_invoker, bool);
+
+impl HttpAccessPathInvoker {
+    /// 放行本次访问：`access_path` 为允许访问的根目录（空串用默认），
+    /// `cookie_life_second` 为鉴权 cookie 有效期（秒）。
+    pub fn allow(&self, access_path: &str, cookie_life_second: i32) {
+        let access_path = const_str_to_ptr!(access_path);
+        unsafe {
+            mk_http_access_path_invoker_do(
+                self.0,
+                ptr::null(),
+                access_path.as_ptr(),
+                cookie_life_second,
+            )
+        }
+    }
+
+    /// 拒绝本次访问，`err_msg` 为错误提示；`cookie_life_second` 内相同 cookie 不再触发鉴权。
+    pub fn deny(&self, err_msg: &str, cookie_life_second: i32) {
+        let err_msg = const_str_to_ptr!(err_msg);
+        unsafe {
+            mk_http_access_path_invoker_do(self.0, err_msg.as_ptr(), ptr::null(), cookie_life_second)
+        }
+    }
+}
+
+impl Clone for HttpAccessPathInvoker {
+    fn clone(&self) -> Self {
+        Self(unsafe { mk_http_access_path_invoker_clone(self.0) }, true)
+    }
+}
+
+impl Drop for HttpAccessPathInvoker {
+    fn drop(&mut self) {
+        unsafe {
+            if self.1 {
+                mk_http_access_path_invoker_clone_release(self.0);
+            }
+        }
+    }
+}
+
+impl From<mk_http_access_path_invoker> for HttpAccessPathInvoker {
+    fn from(value: mk_http_access_path_invoker) -> Self {
         Self(value, false)
     }
 }
@@ -854,7 +911,11 @@ impl Buffer {
         self.len() == 0
     }
 
-    /// 从 C 回调入参构造（加引用）；仅在回调栈内调用有效。
+    /// 从 C 回调入参构造（加引用，Drop 时减引用）。
+    ///
+    /// # Safety
+    /// `ptr` 必须是有效的 mk_buffer 且在本调用期间保持存活；C 侧若传的是
+    /// 栈上 shared_ptr 的地址（如 FrameMerger 回调），必须在回调栈内调用。
     pub(crate) unsafe fn from_raw_ref(ptr: mk_buffer) -> Self {
         Self(mk_buffer_ref(ptr))
     }
@@ -876,6 +937,7 @@ impl Drop for Buffer {
     }
 }
 
+// 引用计数的不可变缓冲：数据只读、ref/unref 原子，可跨线程共享。
 unsafe impl Send for Buffer {}
 unsafe impl Sync for Buffer {}
 
@@ -909,4 +971,6 @@ impl Drop for HttpBody {
     }
 }
 
+// shared_ptr 包装、构造后只被 invoker 消费一次，可跨线程移动；无共享可变
+// 状态访问接口，故不实现 Sync 也够用。
 unsafe impl Send for HttpBody {}
