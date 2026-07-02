@@ -88,6 +88,24 @@ impl Media {
     /// * `duration` - Duration in seconds; if live, set to 0.0.
     /// * `hls_enabled` - Whether to enable HLS output.
     /// * `mp4_enabled` - Whether to enable MP4 recording.
+    /// 以 ini（ProtocolOption 细粒度协议配置：enable_rtsp/enable_rtmp/enable_hls/
+    /// enable_mp4/mp4_save_path 等）创建媒体源；比 [`Media::new`] 的两个开关更全。
+    pub fn new_with_ini(vhost: &str, app: &str, stream: &str, duration: f32, ini: &EnvIni) -> Self {
+        let vhost = const_str_to_ptr!(vhost);
+        let app = const_str_to_ptr!(app);
+        let stream = const_str_to_ptr!(stream);
+        unsafe {
+            mk_media_create2(
+                vhost.as_ptr(),
+                app.as_ptr(),
+                stream.as_ptr(),
+                duration,
+                *ini.as_ref(),
+            )
+        }
+        .into()
+    }
+
     pub fn new_with_default_vhost(
         app: &str,
         stream: &str,
