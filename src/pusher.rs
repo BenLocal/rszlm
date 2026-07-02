@@ -123,17 +123,8 @@ impl PusherBuilder {
 
 pub type OnEventCallbackFn = Box<dyn FnMut(i32, String) + Send + Sync + 'static>;
 
-/// Frees the boxed callback when ZLMediaKit's shared_ptr deleter fires
-/// (shared by `set_on_result2` / `set_on_shutdown2`).
-extern "C" fn free_on_event_cb(user_data: *mut ::std::os::raw::c_void) {
-    crate::ffi_guard(|| {
-        if !user_data.is_null() {
-            unsafe {
-                let _ = Box::from_raw(user_data as *mut OnEventCallbackFn);
-            }
-        }
-    });
-}
+// shared by `set_on_result2` / `set_on_shutdown2`
+crate::free_boxed_cb!(free_on_event_cb, OnEventCallbackFn);
 
 extern "C" fn on_push_event(
     user_data: *mut ::std::os::raw::c_void,

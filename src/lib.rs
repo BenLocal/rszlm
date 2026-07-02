@@ -2,6 +2,7 @@ pub mod event;
 pub mod frame;
 pub mod init;
 pub mod media;
+pub mod mpeg;
 pub mod obj;
 pub mod player;
 pub mod pusher;
@@ -77,5 +78,27 @@ macro_rules! box_to_mut_void_ptr {
 pub(crate) fn ffi_guard<R: Default>(f: impl FnOnce() -> R) -> R {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_default()
 }
+
+/// Generates the `extern "C"` deleter passed as ZLMediaKit's `on_user_data_free`:
+/// reclaims a callback of type `$cb_ty` that was boxed and leaked via
+/// [`box_to_mut_void_ptr!`]，在 ZLM 的 shared_ptr deleter 触发时回收。
+///
+/// 用法：`crate::free_boxed_cb!(free_xxx_cb, OnXxxCallbackFn);`（可带可见性，
+/// 如 `crate::free_boxed_cb!(pub(crate) free_xxx_cb, OnXxxCallbackFn);`）。
+macro_rules! free_boxed_cb {
+    ($vis:vis $free_fn:ident, $cb_ty:ty) => {
+        /// Frees the boxed callback when ZLMediaKit's shared_ptr deleter fires.
+        $vis extern "C" fn $free_fn(user_data: *mut ::std::os::raw::c_void) {
+            $crate::ffi_guard(|| {
+                if !user_data.is_null() {
+                    unsafe {
+                        let _ = Box::from_raw(user_data as *mut $cb_ty);
+                    }
+                }
+            });
+        }
+    };
+}
+pub(crate) use free_boxed_cb;
 
 pub const DEFAULT_VHOST: &str = "__defaultVhost__";

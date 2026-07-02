@@ -235,6 +235,169 @@ impl Media {
     pub fn input_frame(&self, frame: &Frame) -> bool {
         unsafe { mk_media_input_frame(self.0, frame.as_c_ptr()) == 1 }
     }
+
+    /// 输入单帧 H264（可含 00 00 00 01 前缀），时间戳毫秒。
+    pub fn input_h264(&self, data: &[u8], dts: u64, pts: u64) -> bool {
+        unsafe {
+            mk_media_input_h264(
+                self.0,
+                data.as_ptr() as *const ::std::os::raw::c_void,
+                data.len() as i32,
+                dts,
+                pts,
+            ) == 1
+        }
+    }
+
+    /// 输入单帧 H265（可含 00 00 00 01 前缀），时间戳毫秒。
+    pub fn input_h265(&self, data: &[u8], dts: u64, pts: u64) -> bool {
+        unsafe {
+            mk_media_input_h265(
+                self.0,
+                data.as_ptr() as *const ::std::os::raw::c_void,
+                data.len() as i32,
+                dts,
+                pts,
+            ) == 1
+        }
+    }
+
+    /// 输入单帧 AAC：`data` 不含 adts 头；`adts` 为 7 字节 adts 头，可为 None。
+    pub fn input_aac(&self, data: &[u8], dts: u64, adts: Option<&[u8; 7]>) -> bool {
+        unsafe {
+            mk_media_input_aac(
+                self.0,
+                data.as_ptr() as *const ::std::os::raw::c_void,
+                data.len() as i32,
+                dts,
+                adts.map_or(std::ptr::null_mut(), |a| {
+                    a.as_ptr() as *mut ::std::os::raw::c_void
+                }),
+            ) == 1
+        }
+    }
+
+    /// 输入单帧 PCM 音频（需 init_audio 后使用），时间戳毫秒。
+    pub fn input_pcm(&self, data: &[u8], pts: u64) -> bool {
+        unsafe {
+            mk_media_input_pcm(
+                self.0,
+                data.as_ptr() as *mut ::std::os::raw::c_void,
+                data.len() as i32,
+                pts,
+            ) == 1
+        }
+    }
+
+    /// 输入单帧 OPUS/G711 等音频帧，时间戳毫秒。
+    pub fn input_audio(&self, data: &[u8], dts: u64) -> bool {
+        unsafe {
+            mk_media_input_audio(
+                self.0,
+                data.as_ptr() as *const ::std::os::raw::c_void,
+                data.len() as i32,
+                dts,
+            ) == 1
+        }
+    }
+
+    /// 输入 yuv420p 视频帧；`planes`/`linesize` 为 Y/U/V 三平面，`cts` 为采集时间戳毫秒。
+    pub fn input_yuv(&self, planes: [&[u8]; 3], linesize: [i32; 3], cts: u64) {
+        let mut ptrs: [*const ::std::os::raw::c_char; 3] = [
+            planes[0].as_ptr() as *const ::std::os::raw::c_char,
+            planes[1].as_ptr() as *const ::std::os::raw::c_char,
+            planes[2].as_ptr() as *const ::std::os::raw::c_char,
+        ];
+        let mut linesize = linesize;
+        unsafe { mk_media_input_yuv(self.0, ptrs.as_mut_ptr(), linesize.as_mut_ptr(), cts) }
+    }
+
+    /// 观看总人数（含所有 schema）。
+    pub fn total_reader_count(&self) -> i32 {
+        unsafe { mk_media_total_reader_count(self.0) }
+    }
+
+    /// MediaSource.close() 请求关闭本流时触发；收到后应释放本对象及相关资源，
+    /// 否则关闭操作无效。
+    pub fn on_close<T>(&self, cb: T)
+    where
+        T: FnMut() + Send + Sync + 'static,
+    {
+        let cb: OnMediaCloseCallbackFn = Box::new(cb);
+        unsafe {
+            mk_media_set_on_close2(
+                self.0,
+                Some(on_media_close),
+                box_to_mut_void_ptr!(cb),
+                Some(free_media_close_cb),
+            )
+        }
+    }
+
+    /// 播放器 seek 请求（毫秒）；返回 true 表示接受并处理该请求，false 忽略。
+    pub fn on_seek<T>(&self, cb: T)
+    where
+        T: FnMut(u32) -> bool + Send + Sync + 'static,
+    {
+        let cb: OnMediaSeekCallbackFn = Box::new(cb);
+        unsafe {
+            mk_media_set_on_seek2(
+                self.0,
+                Some(on_media_seek),
+                box_to_mut_void_ptr!(cb),
+                Some(free_media_seek_cb),
+            )
+        }
+    }
+
+    /// 播放器暂停/恢复请求（true=暂停）；返回 true 表示接受该请求。
+    pub fn on_pause<T>(&self, cb: T)
+    where
+        T: FnMut(bool) -> bool + Send + Sync + 'static,
+    {
+        let cb: OnMediaPauseCallbackFn = Box::new(cb);
+        unsafe {
+            mk_media_set_on_pause2(
+                self.0,
+                Some(on_media_pause),
+                box_to_mut_void_ptr!(cb),
+                Some(free_media_pause_cb),
+            )
+        }
+    }
+
+    /// 播放器倍速请求（0.5/1.0/2.0…）；返回 true 表示接受该请求。
+    pub fn on_speed<T>(&self, cb: T)
+    where
+        T: FnMut(f32) -> bool + Send + Sync + 'static,
+    {
+        let cb: OnMediaSpeedCallbackFn = Box::new(cb);
+        unsafe {
+            mk_media_set_on_speed2(
+                self.0,
+                Some(on_media_speed),
+                box_to_mut_void_ptr!(cb),
+                Some(free_media_speed_cb),
+            )
+        }
+    }
+
+    /// 本媒体的某 schema 源注册/注销时触发；`regist` true=注册。
+    /// `MediaSource` 引用仅在回调栈内有效。
+    pub fn on_regist<T>(&self, cb: T)
+    where
+        T: FnMut(&crate::obj::MediaSource, bool) + Send + Sync + 'static,
+    {
+        let cb: OnMediaRegistCallbackFn = Box::new(cb);
+        unsafe {
+            mk_media_set_on_regist2(
+                self.0,
+                Some(on_media_regist),
+                box_to_mut_void_ptr!(cb),
+                Some(free_media_regist_cb),
+            )
+        }
+    }
 }
 
 impl Drop for Media {
@@ -256,16 +419,7 @@ unsafe impl Sync for Media {}
 /// ZLM 首次回调后内部会持续重试，回调只报告首次结果。
 pub(crate) type OnSendRtpResultCallbackFn = Box<dyn FnMut(u16, i32, String) + Send + Sync + 'static>;
 
-/// Frees the boxed send-rtp result callback when ZLMediaKit's shared_ptr deleter fires.
-pub(crate) extern "C" fn free_send_rtp_result_cb(user_data: *mut ::std::os::raw::c_void) {
-    crate::ffi_guard(|| {
-        if !user_data.is_null() {
-            unsafe {
-                let _ = Box::from_raw(user_data as *mut OnSendRtpResultCallbackFn);
-            }
-        }
-    });
-}
+crate::free_boxed_cb!(pub(crate) free_send_rtp_result_cb, OnSendRtpResultCallbackFn);
 
 pub(crate) extern "C" fn on_send_rtp_result(
     user_data: *mut ::std::os::raw::c_void,
@@ -276,5 +430,70 @@ pub(crate) extern "C" fn on_send_rtp_result(
     crate::ffi_guard(|| unsafe {
         let cb: &mut OnSendRtpResultCallbackFn = std::mem::transmute(user_data);
         cb(local_port, err, const_ptr_to_string!(msg));
+    });
+}
+
+type OnMediaCloseCallbackFn = Box<dyn FnMut() + Send + Sync + 'static>;
+crate::free_boxed_cb!(free_media_close_cb, OnMediaCloseCallbackFn);
+
+extern "C" fn on_media_close(user_data: *mut ::std::os::raw::c_void) {
+    crate::ffi_guard(|| unsafe {
+        let cb: &mut OnMediaCloseCallbackFn = std::mem::transmute(user_data);
+        cb();
+    });
+}
+
+type OnMediaSeekCallbackFn = Box<dyn FnMut(u32) -> bool + Send + Sync + 'static>;
+crate::free_boxed_cb!(free_media_seek_cb, OnMediaSeekCallbackFn);
+
+extern "C" fn on_media_seek(
+    user_data: *mut ::std::os::raw::c_void,
+    stamp_ms: u32,
+) -> ::std::os::raw::c_int {
+    crate::ffi_guard(|| unsafe {
+        let cb: &mut OnMediaSeekCallbackFn = std::mem::transmute(user_data);
+        cb(stamp_ms) as ::std::os::raw::c_int
+    })
+}
+
+type OnMediaPauseCallbackFn = Box<dyn FnMut(bool) -> bool + Send + Sync + 'static>;
+crate::free_boxed_cb!(free_media_pause_cb, OnMediaPauseCallbackFn);
+
+extern "C" fn on_media_pause(
+    user_data: *mut ::std::os::raw::c_void,
+    pause: ::std::os::raw::c_int,
+) -> ::std::os::raw::c_int {
+    crate::ffi_guard(|| unsafe {
+        let cb: &mut OnMediaPauseCallbackFn = std::mem::transmute(user_data);
+        cb(pause != 0) as ::std::os::raw::c_int
+    })
+}
+
+type OnMediaSpeedCallbackFn = Box<dyn FnMut(f32) -> bool + Send + Sync + 'static>;
+crate::free_boxed_cb!(free_media_speed_cb, OnMediaSpeedCallbackFn);
+
+extern "C" fn on_media_speed(
+    user_data: *mut ::std::os::raw::c_void,
+    speed: f32,
+) -> ::std::os::raw::c_int {
+    crate::ffi_guard(|| unsafe {
+        let cb: &mut OnMediaSpeedCallbackFn = std::mem::transmute(user_data);
+        cb(speed) as ::std::os::raw::c_int
+    })
+}
+
+type OnMediaRegistCallbackFn =
+    Box<dyn FnMut(&crate::obj::MediaSource, bool) + Send + Sync + 'static>;
+crate::free_boxed_cb!(free_media_regist_cb, OnMediaRegistCallbackFn);
+
+extern "C" fn on_media_regist(
+    user_data: *mut ::std::os::raw::c_void,
+    sender: mk_media_source,
+    regist: ::std::os::raw::c_int,
+) {
+    crate::ffi_guard(|| unsafe {
+        let cb: &mut OnMediaRegistCallbackFn = std::mem::transmute(user_data);
+        let source = crate::obj::MediaSource::from(sender);
+        cb(&source, regist != 0);
     });
 }

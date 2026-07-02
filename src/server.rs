@@ -32,6 +32,11 @@ pub fn srt_server_start(port: u16) {
     }
 }
 
+/// 启动调试 shell 服务器（telnet 交互）。返回 0 失败，非 0 为端口号。
+pub fn shell_server_start(port: u16) -> u16 {
+    unsafe { mk_shell_server_start(port) }
+}
+
 pub fn stop_all_server() {
     unsafe {
         mk_stop_all_server();
@@ -181,16 +186,7 @@ impl RtpServer {
 
 type OnRtpServerDetachCallbackFn = Box<dyn FnMut() + Send + Sync + 'static>;
 
-/// Frees the boxed detach callback when ZLMediaKit's shared_ptr deleter fires.
-extern "C" fn free_on_detach_cb(user_data: *mut ::std::os::raw::c_void) {
-    crate::ffi_guard(|| {
-        if !user_data.is_null() {
-            unsafe {
-                let _ = Box::from_raw(user_data as *mut OnRtpServerDetachCallbackFn);
-            }
-        }
-    });
-}
+crate::free_boxed_cb!(free_on_detach_cb, OnRtpServerDetachCallbackFn);
 
 extern "C" fn on_rtp_server_detach(user_data: *mut ::std::os::raw::c_void) {
     crate::ffi_guard(|| unsafe {
@@ -201,16 +197,7 @@ extern "C" fn on_rtp_server_detach(user_data: *mut ::std::os::raw::c_void) {
 
 type OnRtpServerConnectedCallbackFn = Box<dyn FnMut(i32, String, i32) + Send + Sync + 'static>;
 
-/// Frees the boxed connected callback when ZLMediaKit's shared_ptr deleter fires.
-extern "C" fn free_on_connected_cb(user_data: *mut ::std::os::raw::c_void) {
-    crate::ffi_guard(|| {
-        if !user_data.is_null() {
-            unsafe {
-                let _ = Box::from_raw(user_data as *mut OnRtpServerConnectedCallbackFn);
-            }
-        }
-    });
-}
+crate::free_boxed_cb!(free_on_connected_cb, OnRtpServerConnectedCallbackFn);
 
 extern "C" fn on_rtp_server_connected(
     user_data: *mut ::std::os::raw::c_void,

@@ -109,16 +109,7 @@ unsafe impl Send for Decoder {}
 
 type OnDecodeCallbackFn = Box<dyn FnMut(FramePix) + Send + Sync + 'static>;
 
-/// Frees the boxed decode callback when ZLMediaKit's shared_ptr deleter fires.
-extern "C" fn free_on_decode_cb(user_data: *mut ::std::os::raw::c_void) {
-    crate::ffi_guard(|| {
-        if !user_data.is_null() {
-            unsafe {
-                let _ = Box::from_raw(user_data as *mut OnDecodeCallbackFn);
-            }
-        }
-    });
-}
+crate::free_boxed_cb!(free_on_decode_cb, OnDecodeCallbackFn);
 
 extern "C" fn on_decode_frame(user_data: *mut ::std::os::raw::c_void, frame: mk_frame_pix) {
     crate::ffi_guard(|| unsafe {

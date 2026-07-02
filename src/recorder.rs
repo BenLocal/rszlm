@@ -2,6 +2,32 @@ use rszlm_sys::*;
 
 use crate::const_str_to_ptr;
 
+/// 开始事件视频录制：以当前时刻为基准，回溯 `back_ms`、后续 `forward_ms`
+/// 的内容剪辑成 mp4，保存到相对路径 `path`（含文件名）。返回是否成功。
+pub fn recorder_start_task(
+    vhost: &str,
+    app: &str,
+    stream: &str,
+    path: &str,
+    back_ms: u32,
+    forward_ms: u32,
+) -> bool {
+    let vhost = const_str_to_ptr!(vhost);
+    let app = const_str_to_ptr!(app);
+    let stream = const_str_to_ptr!(stream);
+    let path = const_str_to_ptr!(path);
+    unsafe {
+        mk_recorder_start_task(
+            vhost.as_ptr(),
+            app.as_ptr(),
+            stream.as_ptr(),
+            path.as_ptr(),
+            back_ms,
+            forward_ms,
+        ) == 1
+    }
+}
+
 pub struct FlvRecorder(mk_flv_recorder);
 
 impl FlvRecorder {

@@ -159,6 +159,68 @@ impl EnvIni {
     pub fn dump(&self) -> String {
         unsafe { const_ptr_to_string!(mk_ini_dump_string(self.0)) }
     }
+
+    /// 从 ini 格式文本加载（合并进当前配置）。
+    pub fn load_string(&self, ini_text: &str) {
+        let ini_text = const_str_to_ptr!(ini_text);
+        unsafe { mk_ini_load_string(self.0, ini_text.as_ptr()) }
+    }
+
+    /// 从 ini 文件加载（合并进当前配置）。
+    pub fn load_file(&self, path: &str) {
+        let path = const_str_to_ptr!(path);
+        unsafe { mk_ini_load_file(self.0, path.as_ptr()) }
+    }
+
+    /// 把当前配置写出到文件。
+    pub fn dump_file(&self, path: &str) {
+        let path = const_str_to_ptr!(path);
+        unsafe { mk_ini_dump_file(self.0, path.as_ptr()) }
+    }
+}
+
+/// 设置全局配置项（等价于修改全局 ini 后生效）。
+pub fn set_global_option(key: &str, val: &str) {
+    let key = const_str_to_ptr!(key);
+    let val = const_str_to_ptr!(val);
+    unsafe { mk_set_option(key.as_ptr(), val.as_ptr()) }
+}
+
+/// 读取全局配置项。
+pub fn get_global_option(key: &str) -> String {
+    let key = const_str_to_ptr!(key);
+    unsafe { const_ptr_to_string!(mk_get_option(key.as_ptr())) }
+}
+
+/// 设置日志文件切割参数（单文件最大 MB 数、最大文件个数）。
+pub fn set_log(file_max_size_mb: i32, file_max_count: i32) {
+    unsafe { mk_set_log(file_max_size_mb, file_max_count) }
+}
+
+type OnStatisticCallbackFn = Box<dyn FnMut(String) + Send + Sync + 'static>;
+
+crate::free_boxed_cb!(free_statistic_cb, OnStatisticCallbackFn);
+
+extern "C" fn on_get_statistic(user_data: *mut ::std::os::raw::c_void, ini: mk_ini) {
+    crate::ffi_guard(|| unsafe {
+        let cb: &mut OnStatisticCallbackFn = std::mem::transmute(user_data);
+        cb(const_ptr_to_string!(mk_ini_dump_string(ini)));
+    });
+}
+
+/// 获取服务器内存/对象统计，结果为 ini dump 文本，经回调返回（可能异步触发）。
+pub fn get_statistic<T>(cb: T)
+where
+    T: FnMut(String) + Send + Sync + 'static,
+{
+    let cb: OnStatisticCallbackFn = Box::new(cb);
+    unsafe {
+        mk_get_statistic(
+            Some(on_get_statistic),
+            crate::box_to_mut_void_ptr!(cb),
+            Some(free_statistic_cb),
+        )
+    }
 }
 
 impl Drop for EnvIni {

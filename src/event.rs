@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     const_ptr_to_string, const_str_to_ptr,
-    obj::{AuthInvoker, MediaInfo, MediaSource, Parser, RecordInfo, RtcTransport, SockInfo},
+    obj::{AuthInvoker, HttpBody, MediaInfo, MediaSource, Parser, RecordInfo, RtcTransport, SockInfo},
 };
 
 pub static EVENTS: Lazy<RwLock<Event>> = Lazy::new(|| RwLock::new(Event::new()));
@@ -668,6 +668,40 @@ impl HttpResponseInvoker {
         let body = const_str_to_ptr!(body);
         unsafe {
             mk_http_response_invoker_do_string(self.0, code, p_argv.as_mut_ptr(), body.as_ptr())
+        }
+    }
+
+    /// 以 [`HttpBody`]（字符串/文件/缓冲）应答。headers 为 key、value 交替排列。
+    pub fn respond(&self, code: i32, headers: Vec<String>, body: &HttpBody) {
+        let cstr_argv: Vec<_> = headers
+            .iter()
+            .map(|arg| std::ffi::CString::new(arg.as_str()).unwrap())
+            .collect();
+
+        let mut p_argv: Vec<_> = cstr_argv.iter().map(|arg| arg.as_ptr()).collect();
+        p_argv.push(std::ptr::null_mut());
+
+        unsafe { mk_http_response_invoker_do(self.0, code, p_argv.as_mut_ptr(), body.inner()) }
+    }
+
+    /// 直接以本地文件应答（ZLM 处理 mime/range 等）。headers 为 key、value 交替排列。
+    pub fn respond_file(&self, request: &Parser, headers: Vec<String>, file_path: &str) {
+        let cstr_argv: Vec<_> = headers
+            .iter()
+            .map(|arg| std::ffi::CString::new(arg.as_str()).unwrap())
+            .collect();
+
+        let mut p_argv: Vec<_> = cstr_argv.iter().map(|arg| arg.as_ptr()).collect();
+        p_argv.push(std::ptr::null_mut());
+
+        let file_path = const_str_to_ptr!(file_path);
+        unsafe {
+            mk_http_response_invoker_do_file(
+                self.0,
+                request.inner(),
+                p_argv.as_mut_ptr(),
+                file_path.as_ptr(),
+            )
         }
     }
 }
