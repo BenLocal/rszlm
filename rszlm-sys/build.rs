@@ -245,15 +245,43 @@ fn build() -> io::Result<()> {
     Ok(())
 }
 
+fn copy_runtime_libs(
+    src_dir: &std::path::Path,
+    dst_dir: &std::path::Path,
+    so_name: &str,
+    target_os: &str,
+) {
+    if std::fs::create_dir_all(dst_dir).is_err() {
+        return;
+    }
+    let _ = std::fs::copy(src_dir.join(so_name), dst_dir.join(so_name));
+    if target_os == "windows" {
+        if let Ok(entries) = std::fs::read_dir(src_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                {
+                    if let Some(name) = path.file_name() {
+                        let _ = std::fs::copy(&path, dst_dir.join(name));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn link_dynamic(zlm_link_path: &PathBuf) {
     println!("cargo:rustc-link-lib=dylib=mk_api");
 
-    // The shared lib lives in OUT_DIR (or ZLM_DIR), which is not on any runtime
-    // search path — and `cargo:rustc-link-arg` rpath does NOT propagate to the
-    // dependent binary. So copy libmk_api.{so,dylib,dll} (plus companion Windows
-    // DLLs when installed in `bin/`) into Cargo's `deps` dir:
-    // `cargo run` / `cargo test` add that dir to the runtime library path, so the
-    // produced binary can load it without a manual LD_LIBRARY_PATH.
+    // Cargo adds native search paths inside OUT_DIR / target to PATH and
+    // LD_LIBRARY_PATH / DYLD_FALLBACK_LIBRARY_PATH when running tests/binaries,
+    // so stage runtime libs into OUT_DIR/runtime-lib (works even when ZLM_DIR is
+    // outside target/ or Cargo nests build/<pkg>/<hash>/out). Also copy into
+    // target/<profile>/deps for legacy direct invocation.
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let so_name = match target_os.as_str() {
         "windows" => "mk_api.dll",
@@ -274,34 +302,14 @@ fn link_dynamic(zlm_link_path: &PathBuf) {
         .find(|p| p.file_name().is_some_and(|n| n == "build"))
         .and_then(|p| p.parent());
     if let Some(src_dir) = runtime_dir {
-        if src_dir != *zlm_link_path {
-            println!(
-                "cargo:rustc-link-search=native={}",
-                src_dir.to_string_lossy()
-            );
-        }
+        let runtime_out = out.join("runtime-lib");
+        copy_runtime_libs(&src_dir, &runtime_out, so_name, &target_os);
+        println!(
+            "cargo:rustc-link-search=native={}",
+            runtime_out.to_string_lossy()
+        );
         if let Some(profile_dir) = profile_dir {
-            let dst_dir = profile_dir.join("deps");
-            if std::fs::create_dir_all(&dst_dir).is_ok() {
-                let _ = std::fs::copy(src_dir.join(so_name), dst_dir.join(so_name));
-                if target_os == "windows" {
-                    if let Ok(entries) = std::fs::read_dir(&src_dir) {
-                        for entry in entries.flatten() {
-                            let path = entry.path();
-                            if path.is_file()
-                                && path
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-                            {
-                                if let Some(name) = path.file_name() {
-                                    let _ = std::fs::copy(&path, dst_dir.join(name));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            copy_runtime_libs(&src_dir, &profile_dir.join("deps"), so_name, &target_os);
         }
     }
 }

@@ -103,6 +103,7 @@ jobs:
           INSTALL_DIR=$(cygpath -m "$RUNNER_TEMP/zlm-install")
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "install_dir=$INSTALL_DIR" >> "$GITHUB_OUTPUT"
+          echo "$(cygpath -w "$RUNNER_TEMP/zlm-install/bin")" >> "$GITHUB_PATH"
       - name: Cache ZLMediaKit mk_api SDK
         id: zlm-cache
         uses: actions/cache@v4
