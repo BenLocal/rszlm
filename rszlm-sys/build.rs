@@ -73,20 +73,10 @@ fn use_prebuilt() -> bool {
 /// Platform-specific asset file name inside a release, e.g.
 /// `zlmediakit_master_linux_amd64_latest.tar.gz`.
 ///
-/// The default branch follows the active features: `webrtc` builds need the
-/// `feature_transcode2` package (it ships a `libmk_api` compiled with WebRTC),
-/// everything else uses `master`. `ZLM_BRANCH` overrides this.
-///
-/// Note: as of the current releases, `feature_transcode2` only ships
-/// linux/{amd64,arm64} — webrtc dynamic builds on macOS/Windows have no prebuilt
-/// and must set `ZLM_BUILD_FROM_SOURCE=1` (or point `ZLM_DIR` at a local build).
+/// Defaults to `master` (latest `master` prebuilt packages include both WebRTC
+/// and FFmpeg). Set `ZLM_BRANCH` to override.
 fn prebuilt_asset_name() -> String {
-    let default_branch = if cfg!(feature = "webrtc") {
-        "feature_transcode2"
-    } else {
-        "master"
-    };
-    let branch = env::var("ZLM_BRANCH").unwrap_or_else(|_| default_branch.to_string());
+    let branch = env::var("ZLM_BRANCH").unwrap_or_else(|_| "master".to_string());
     let os = match env::var("CARGO_CFG_TARGET_OS").unwrap().as_str() {
         "windows" => "windows",
         "macos" => "macos",
@@ -124,16 +114,19 @@ fn prebuilt_url() -> String {
 ///
 /// Implemented entirely with Rust crates (`ureq` + `flate2`/`tar` + `zip`) so the
 /// build does not depend on external `curl`/`tar`/`unzip` executables.
-fn download_prebuilt() -> io::Result<()> {
-    let url = prebuilt_url();
+fn download_prebuilt(url: &str) -> io::Result<()> {
     let install = src_install_path();
-    std::fs::create_dir_all(&install)?;
+    let tmp = out_dir().join("zlm-install.tmp");
+    if tmp.exists() {
+        std::fs::remove_dir_all(&tmp)?;
+    }
+    std::fs::create_dir_all(&tmp)?;
 
     let is_zip = url.ends_with(".zip");
 
     println!("cargo:warning=downloading prebuilt ZLMediaKit from {url}");
 
-    let resp = ureq::get(&url).call().map_err(|e| {
+    let resp = ureq::get(url).call().map_err(|e| {
         io::Error::new(
             io::ErrorKind::Other,
             format!("failed to download prebuilt ZLMediaKit from {url}: {e}"),
@@ -151,7 +144,7 @@ fn download_prebuilt() -> io::Result<()> {
         let mut zip = zip::ZipArchive::new(io::Cursor::new(buf)).map_err(|e| {
             io::Error::new(io::ErrorKind::Other, format!("invalid zip archive: {e}"))
         })?;
-        zip.extract(&install).map_err(|e| {
+        zip.extract(&tmp).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::Other,
                 format!("failed to extract prebuilt zip archive: {e}"),
@@ -160,8 +153,14 @@ fn download_prebuilt() -> io::Result<()> {
     } else {
         // stream gzip -> tar straight to disk, no intermediate buffer
         let gz = flate2::read::GzDecoder::new(reader);
-        tar::Archive::new(gz).unpack(&install)?;
+        tar::Archive::new(gz).unpack(&tmp)?;
     }
+
+    std::fs::write(tmp.join(".prebuilt_url"), url)?;
+    if install.exists() {
+        std::fs::remove_dir_all(&install)?;
+    }
+    std::fs::rename(&tmp, &install)?;
 
     Ok(())
 }
@@ -251,21 +250,45 @@ fn link_dynamic(zlm_link_path: &PathBuf) {
 
     // The shared lib lives in OUT_DIR (or ZLM_DIR), which is not on any runtime
     // search path — and `cargo:rustc-link-arg` rpath does NOT propagate to the
-    // dependent binary. So copy libmk_api.{so,dylib,dll} into Cargo's `deps` dir:
+    // dependent binary. So copy libmk_api.{so,dylib,dll} (plus companion Windows
+    // DLLs when installed in `bin/`) into Cargo's `deps` dir:
     // `cargo run` / `cargo test` add that dir to the runtime library path, so the
     // produced binary can load it without a manual LD_LIBRARY_PATH.
-    let so_name = match env::var("CARGO_CFG_TARGET_OS").unwrap().as_str() {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let so_name = match target_os.as_str() {
         "windows" => "mk_api.dll",
         "macos" | "ios" => "libmk_api.dylib",
         _ => "libmk_api.so",
     };
-    let src = zlm_link_path.join(so_name);
-    if src.exists() {
+    let runtime_dir = if zlm_link_path.join(so_name).exists() {
+        Some(zlm_link_path.clone())
+    } else {
+        zlm_link_path
+            .parent()
+            .map(|p| p.join("bin"))
+            .filter(|bin_dir| bin_dir.join(so_name).exists())
+    };
+    if let (Some(src_dir), Some(profile_dir)) = (runtime_dir, out_dir().ancestors().nth(3)) {
         // OUT_DIR = <target>/[<triple>/]<profile>/build/<pkg>-<hash>/out
-        if let Some(profile_dir) = out_dir().ancestors().nth(3) {
-            let dst_dir = profile_dir.join("deps");
-            if std::fs::create_dir_all(&dst_dir).is_ok() {
-                let _ = std::fs::copy(&src, dst_dir.join(so_name));
+        let dst_dir = profile_dir.join("deps");
+        if std::fs::create_dir_all(&dst_dir).is_ok() {
+            let _ = std::fs::copy(src_dir.join(so_name), dst_dir.join(so_name));
+            if target_os == "windows" {
+                if let Ok(entries) = std::fs::read_dir(&src_dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_file()
+                            && path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                        {
+                            if let Some(name) = path.file_name() {
+                                let _ = std::fs::copy(&path, dst_dir.join(name));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -362,21 +385,22 @@ fn buildgen() {
         );
 
         if use_prebuilt() {
-            // download prebuilt binaries from the release unless already extracted.
-            // The prebuilt libmk_api.so already bundles WebRTC + libsrtp, so there
-            // is no separate libsrtp source build here (no `find_libsrtp2`).
-            if std::fs::metadata(&src_install_path().join("include").join("mk_mediakit.h"))
-                .is_err()
-            {
-                download_prebuilt().unwrap();
+            // Download prebuilt binaries from the release unless already extracted
+            // for the exact same URL. The prebuilt libmk_api already bundles
+            // WebRTC + libsrtp, so there is no separate libsrtp source build here.
+            let url = prebuilt_url();
+            let header_exists =
+                std::fs::metadata(&src_install_path().join("include").join("mk_mediakit.h"))
+                    .is_ok();
+            let cached_url = std::fs::read_to_string(src_install_path().join(".prebuilt_url")).ok();
+            if !header_exists || cached_url.as_deref() != Some(url.as_str()) {
+                download_prebuilt(&url).unwrap();
             }
         } else {
             // source build: ZLMediaKit (incl. the webrtc feature) needs libsrtp at
             // build time, so resolve/build it before compiling ZLMediaKit.
             find_libsrtp2();
-            if std::fs::metadata(&src_install_path().join("lib").join("libzlmediakit.a"))
-                .is_err()
-            {
+            if std::fs::metadata(&src_install_path().join("lib").join("libzlmediakit.a")).is_err() {
                 build().unwrap();
             }
         }
@@ -397,6 +421,7 @@ fn buildgen() {
     // generate bindings
     let bindings = bindgen::Builder::default()
         .header(zlm_install_include.join("mk_mediakit.h").to_string_lossy())
+        .clang_arg("-DENABLE_RTPPROXY")
         .derive_default(true)
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .generate()
