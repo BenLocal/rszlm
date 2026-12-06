@@ -19,6 +19,7 @@ jobs:
   test-linux-amd64:
     name: test / ubuntu-22.04 (full)
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -39,6 +40,7 @@ jobs:
   test-linux-noffmpeg:
     name: test / ${{ matrix.os }} (${{ matrix.arch }}, noffmpeg)
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -70,6 +72,7 @@ jobs:
   test-macos:
     name: test / macos-latest (arm64)
     runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -87,6 +90,7 @@ jobs:
   test-windows:
     name: test / windows-latest (x64)
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -100,8 +104,10 @@ jobs:
         shell: bash
         run: |
           SHA=$(git ls-remote https://github.com/ZLMediaKit/ZLMediaKit.git HEAD | awk '{print $1}')
+          ZLTK_SHA=$(git ls-remote https://github.com/ZLMediaKit/ZLToolKit.git refs/heads/master | awk '{print $1}')
           INSTALL_DIR=$(cygpath -m "$RUNNER_TEMP/zlm-install")
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "zltk_sha=$ZLTK_SHA" >> "$GITHUB_OUTPUT"
           echo "install_dir=$INSTALL_DIR" >> "$GITHUB_OUTPUT"
           echo "$(cygpath -w "$RUNNER_TEMP/zlm-install/bin")" >> "$GITHUB_PATH"
       - name: Cache ZLMediaKit mk_api SDK
@@ -109,7 +115,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/zlm-install
-          key: zlm-mk-api-win-x64-${{ steps.zlm.outputs.sha }}
+          key: zlm-mk-api-win-x64-${{ steps.zlm.outputs.sha }}-${{ steps.zlm.outputs.zltk_sha }}
       - name: Build ZLMediaKit mk_api (cache miss)
         if: steps.zlm-cache.outputs.cache-hit != 'true'
         shell: bash
@@ -122,6 +128,9 @@ jobs:
           cp .gitmodules_github .gitmodules
           git submodule sync
           git submodule update --init --recursive
+          # Advance ZLToolKit to master for PR #299 (c7beb4f9), which fixes the Windows epoll_close hang on process exit.
+          git -C 3rdpart/ZLToolKit fetch origin master
+          git -C 3rdpart/ZLToolKit checkout FETCH_HEAD
           cmake -S . -B build -A x64 \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_BUILD_TYPE=Release \

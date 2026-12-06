@@ -130,8 +130,11 @@ pub(crate) mod test_helpers {
 
     extern "C" fn cleanup_zlm_servers() {
         crate::server::stop_all_server();
-        // Drain async socket-close callbacks posted to the pollers before `~EventPollerPool`
-        // runs during static destruction so no poller thread stays detached in `_pending_delete`.
+        // On POSIX, drain async socket-close callbacks posted to the pollers before
+        // `~EventPollerPool` runs during static destruction so no poller thread stays
+        // detached in `_pending_delete`. Skip on Windows, where `ExitProcess` may
+        // terminate background threads before teardown completes.
+        #[cfg(not(target_os = "windows"))]
         for _ in 0..2 {
             for _ in 0..4 {
                 crate::thread::EventThread::from_pool().sync_do(|| {});
