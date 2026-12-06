@@ -2,8 +2,8 @@ use rszlm_sys::*;
 
 use crate::const_str_to_ptr;
 
-/// 开始事件视频录制：以当前时刻为基准，回溯 `back_ms`、后续 `forward_ms`
-/// 的内容剪辑成 mp4，保存到相对路径 `path`（含文件名）。返回是否成功。
+/// Starts an event-triggered MP4 clip recording: captures `back_ms` before and `forward_ms`
+/// after the current moment, saving to relative `path` (including filename). Returns `true` on success.
 pub fn recorder_start_task(
     vhost: &str,
     app: &str,
@@ -61,10 +61,10 @@ impl Drop for FlvRecorder {
 pub struct Recorder;
 
 impl Recorder {
-    /// 是否正在录制
-    /// - typ:
-    ///    - 0:hls
-    ///    - 1:MP4
+    /// Returns whether the stream is currently being recorded.
+    /// - `typ`:
+    ///   - 0: HLS
+    ///   - 1: MP4
     pub fn is_recording(typ: u32, vhost: &str, app: &str, stream: &str) -> bool {
         let vhost = const_str_to_ptr!(vhost);
         let app = const_str_to_ptr!(app);

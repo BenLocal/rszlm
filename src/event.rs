@@ -113,8 +113,8 @@ impl Event {
         self.subscribe();
     }
 
-    /// HTTP 文件服务器访问文件/目录鉴权事件：在回调里调
-    /// [`HttpAccessMessage::invoker`] 的 allow/deny 决定是否放行。
+    /// HTTP file-server access control event: call allow/deny on
+    /// [`HttpAccessMessage::invoker`] to authorize or reject the request.
     pub fn on_http_access(&mut self, cb: impl Fn(HttpAccessMessage) + Sync + Send + 'static) {
         self.on_http_access = Some(Arc::new(cb));
         self.inner.on_mk_http_access = Some(on_mk_http_access);
@@ -603,7 +603,7 @@ extern "C" fn on_mk_http_before_access(
         if let Some(cb) = cb {
             let old_path = unsafe { const_ptr_to_string!(path) };
             // ZLMediaKit expects the redirect path to be written *in place* into the
-            // existing `path` buffer (see mk_events.h: "覆盖path参数...可以重定向").
+            // existing `path` buffer (per `mk_events.h`: overwriting `path` redirects).
             // The buffer capacity is unknown, but it held `old_path` + NUL, so we
             // cap the write at that length to avoid overflow (longer paths truncate).
             let cap = old_path.len();
@@ -663,15 +663,15 @@ pub struct HttpRequestMessage {
     pub invoker: HttpResponseInvoker,
 }
 
-/// `on_http_access` 事件消息：HTTP 文件服务器收到文件/目录访问，
-/// 通过 `invoker.allow/deny` 控制访问权限。
+/// `on_http_access` event message: sent when the HTTP file server receives a file
+/// or directory access request; use `invoker.allow`/`deny` to control access.
 #[derive(Debug)]
 pub struct HttpAccessMessage {
     pub sender: SockInfo,
     pub parser: Parser,
-    /// 请求的文件/目录绝对路径。
+    /// Absolute path of the requested file or directory.
     pub path: String,
-    /// path 是否为目录。
+    /// Whether `path` is a directory.
     pub is_dir: bool,
     pub invoker: HttpAccessPathInvoker,
 }
@@ -717,7 +717,7 @@ impl HttpResponseInvoker {
         }
     }
 
-    /// 以 [`HttpBody`]（字符串/文件/缓冲）应答。headers 为 key、value 交替排列。
+    /// Responds with an [`HttpBody`] (string, file, or buffer). `headers` are alternating key/value pairs.
     pub fn respond(&self, code: i32, headers: Vec<String>, body: &HttpBody) {
         let cstr_argv: Vec<_> = headers
             .iter()
@@ -730,7 +730,8 @@ impl HttpResponseInvoker {
         unsafe { mk_http_response_invoker_do(self.0, code, p_argv.as_mut_ptr(), body.inner()) }
     }
 
-    /// 直接以本地文件应答（ZLM 处理 mime/range 等）。headers 为 key、value 交替排列。
+    /// Responds directly with a local file (ZLMediaKit handles MIME type, Range requests, etc.).
+    /// `headers` are alternating key/value pairs.
     pub fn respond_file(&self, request: &Parser, headers: Vec<String>, file_path: &str) {
         let cstr_argv: Vec<_> = headers
             .iter()

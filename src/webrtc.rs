@@ -8,12 +8,14 @@ pub fn rtc_server_start(port: u16) {
     }
 }
 
-/// 启动 WebRTC 信令服务器（websocket）。返回 0 失败，非 0 为端口号。
+/// Starts the WebRTC signaling server (WebSocket). Returns `0` on failure, or the bound port.
 pub fn signaling_server_start(port: u16, ssl: bool) -> u16 {
     unsafe { mk_signaling_server_start(port, ssl as i32) }
 }
 
-/// 启动 ICE 服务器。返回 0 失败，非 0 为端口号。
+/// Starts the ICE server.
+///
+/// Note: upstream `mk_ice_server_start` currently always returns `0` even when starting succeeds.
 pub fn ice_server_start(port: u16) -> u16 {
     unsafe { mk_ice_server_start(port) }
 }
@@ -62,7 +64,7 @@ extern "C" fn on_webrtc_get_answer_sdp(
     });
 }
 
-/// 房间保活结果回调 `(room_key, err)`：err 为 None 表示成功。
+/// Room keep-alive result callback `(room_key, err)`: `err == None` indicates success.
 type OnRoomKeeperResultCallbackFn =
     Box<dyn FnMut(Option<String>, Option<String>) + Send + Sync + 'static>;
 
@@ -89,8 +91,9 @@ extern "C" fn on_room_keeper_result(
     });
 }
 
-/// 作为 WebRTC-Peer 向信令服务器注册房间并保活。
-/// 回调 `(room_key, err)`：成功时 room_key 有值（用于 [`del_room_keeper`]），失败时 err 有值。
+/// Registers and keeps alive a room as a WebRTC-Peer with the signaling server.
+/// Callback `(room_key, err)`: on success `room_key` is populated (pass to [`del_room_keeper`]);
+/// on failure `err` is populated.
 pub fn add_room_keeper<T>(room_id: &str, server_host: &str, server_port: u16, ssl: bool, cb: T)
 where
     T: FnMut(Option<String>, Option<String>) + Send + Sync + 'static,
@@ -111,7 +114,7 @@ where
     }
 }
 
-/// 注销 [`add_room_keeper`] 注册的房间。回调含义同 add。
+/// Unregisters a room created by [`add_room_keeper`]. Callback semantics match `add_room_keeper`.
 pub fn del_room_keeper<T>(room_key: &str, cb: T)
 where
     T: FnMut(Option<String>, Option<String>) + Send + Sync + 'static,
@@ -128,9 +131,9 @@ where
     }
 }
 
-// mk_webrtc_list_room_keeper / mk_webrtc_list_rooms 的回调没有 user_data，
-// 但 ZLM 实现是调用栈内同步遍历注册表（s_rooms.for_each），故用线程本地
-// 累加器接收；每条数据是 strdup 出来的 JSON，拷贝后需 mk_free 释放。
+// `mk_webrtc_list_room_keeper` and `mk_webrtc_list_rooms` take no `user_data`,
+// and ZLMediaKit iterates synchronously on the calling stack (`s_rooms.for_each`),
+// so a thread-local Vec collects the results; each item is `strdup`'d JSON freed via `mk_free`.
 thread_local! {
     static ROOM_LIST_SLOT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -145,24 +148,24 @@ extern "C" fn on_room_list_data(data: *const ::std::os::raw::c_char) {
     });
 }
 
-/// 列出本端注册的全部房间保活信息（每项为一段 JSON）。
+/// Lists all locally registered room keepers (each entry is a JSON string).
 pub fn list_room_keepers() -> Vec<String> {
     ROOM_LIST_SLOT.with(|slot| slot.borrow_mut().clear());
     unsafe { mk_webrtc_list_room_keeper(Some(on_room_list_data)) };
     ROOM_LIST_SLOT.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
 }
 
-/// 信令服务器侧：列出全部已注册房间（每项为一段 JSON）。
+/// Signaling-server side: lists all registered rooms (each entry is a JSON string).
 pub fn list_rooms() -> Vec<String> {
     ROOM_LIST_SLOT.with(|slot| slot.borrow_mut().clear());
     unsafe { mk_webrtc_list_rooms(Some(on_room_list_data)) };
     ROOM_LIST_SLOT.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
 }
 
-// mk_webrtc_get_proxy_player_info 的回调既没有 user_data、成功路径又是异步
-// （getTransportInfo 回调在 transport 线程触发），只能用全局 FIFO 配对。
-// 并发调用时应答顺序理论上可能与请求顺序不一致（C API 限制），本 API 通常
-// 仅用于诊断，串行调用即可规避。
+// `mk_webrtc_get_proxy_player_info` provides no `user_data` and its success path
+// fires asynchronously on the transport thread (`getTransportInfo`), so callbacks are
+// paired via a global FIFO. Under concurrent calls, responses may arrive out of order
+// (a C API limitation); intended for diagnostics, so serialize calls if ordering matters.
 static PROXY_INFO_QUEUE: once_cell::sync::Lazy<
     std::sync::Mutex<std::collections::VecDeque<ProxyPlayerInfoCallbackFn>>,
 > = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
@@ -176,8 +179,8 @@ extern "C" fn on_proxy_player_info(
     crate::ffi_guard(|| unsafe {
         let cb = PROXY_INFO_QUEUE.lock().unwrap().pop_front();
         if let Some(cb) = cb {
-            // 注意：C 侧的字符串有的是 strdup、有的是静态字面量，无法区分，
-            // 故只拷贝不释放（上游实现的固有小额泄漏）。
+            // Note: C passes either `strdup`'d strings or static literals with no way to
+            // distinguish them, so we copy without freeing (minor upstream-inherent leak).
             let result = if !info_json.is_null() {
                 Ok(const_ptr_to_string!(info_json))
             } else {
@@ -188,8 +191,8 @@ extern "C" fn on_proxy_player_info(
     });
 }
 
-/// 获取 WebRTC 类型拉流代理的 transport 信息（JSON）。
-/// 回调可能在 ZLM 线程异步触发；并发调用见模块内注释的顺序性说明。
+/// Queries transport info (JSON) for a WebRTC proxy player.
+/// The callback may fire asynchronously on a ZLMediaKit thread; see module comments on concurrency.
 pub fn get_proxy_player_info<T>(player: &ProxyPlayer, cb: T)
 where
     T: FnOnce(Result<String, String>) + Send + 'static,

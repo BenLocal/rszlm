@@ -11,7 +11,9 @@ use crate::{
     box_to_mut_void_ptr, const_ptr_to_string, const_str_to_ptr,
     frame::Frame,
     init::EnvIni,
-    media::{free_send_rtp_result_cb, on_send_rtp_result, OnSendRtpResultCallbackFn, RtpSendConType},
+    media::{
+        free_send_rtp_result_cb, on_send_rtp_result, OnSendRtpResultCallbackFn, RtpSendConType,
+    },
 };
 
 #[derive(Debug)]
@@ -133,9 +135,9 @@ impl MediaSource {
         }
     }
 
-    /// 开始把本源以 ps-rtp 发往 `dst_url:dst_port`（对已注册流做 GB28181 级联转发）。
+    /// Starts sending this source as PS-RTP to `dst_url:dst_port` (GB28181 cascade forwarding of a registered stream).
     ///
-    /// `ssrc` 为十进制字符串；`options` 传 None 用 ZLM 默认参数。线程安全。
+    /// `ssrc` is a decimal string; pass `None` for `options` to use ZLMediaKit defaults. Thread-safe.
     pub fn start_send_rtp<T>(
         &self,
         dst_url: &str,
@@ -188,7 +190,7 @@ impl MediaSource {
         }
     }
 
-    /// 停止本源的全部 ps-rtp 发送。返回 ZLM 是否执行成功。线程安全。
+    /// Stops all PS-RTP sending for this source. Returns `true` if ZLMediaKit succeeded. Thread-safe.
     pub fn stop_send_rtp(&self) -> bool {
         unsafe { mk_media_source_stop_send_rtp(self.0) != 0 }
     }
@@ -197,8 +199,8 @@ impl MediaSource {
         unsafe { const_ptr_to_string!(mk_media_source_get_vhost(self.0)) }
     }
 
-    /// 源类型（对应 ZLM MediaOriginType：0 unknown/1 rtmp_push/2 rtsp_push/3 rtp_push/
-    /// 4 pull/5 ffmpeg_pull/6 mp4_vod/7 device_chn/8 rtc_push/9 srt_push）。
+    /// Origin type (maps to ZLMediaKit `MediaOriginType`: 0 unknown / 1 rtmp_push / 2 rtsp_push /
+    /// 3 rtp_push / 4 pull / 5 ffmpeg_pull / 6 mp4_vod / 7 device_chn / 8 rtc_push / 9 srt_push).
     pub fn origin_type(&self) -> i32 {
         unsafe { mk_media_source_get_origin_type(self.0) }
     }
@@ -211,51 +213,53 @@ impl MediaSource {
         unsafe { const_ptr_to_string!(mk_media_source_get_origin_url(self.0)) }
     }
 
-    /// 创建时间（unix 秒）。
+    /// Creation time (Unix seconds).
     pub fn create_stamp(&self) -> u64 {
         unsafe { mk_media_source_get_create_stamp(self.0) }
     }
 
-    /// 无人观看后存活时长（秒）。
+    /// Time-to-live with no readers (in seconds).
     pub fn alive_second(&self) -> u64 {
         unsafe { mk_media_source_get_alive_second(self.0) }
     }
 
-    /// 数据速率（bytes/s）。
+    /// Bitrate / throughput in bytes per second.
     pub fn bytes_speed(&self) -> i32 {
         unsafe { mk_media_source_get_bytes_speed(self.0) }
     }
 
-    /// 某 track 的丢包率。
+    /// Packet loss rate for the given track.
     pub fn track_loss(&self, track: &Track) -> f32 {
         unsafe { mk_media_source_get_track_loss(self.0, track.inner()) }
     }
 
-    /// 是否在录制（record_type 对应 ZLM Recorder::type：
-    /// 0 hls / 1 mp4 / 2 hls.fmp4 / 3 fmp4 直播 / 4 ts 直播）。
+    /// Returns whether the stream is currently recording (`record_type` maps to `Recorder::type`:
+    /// 0 HLS / 1 MP4 / 2 HLS-fMP4 / 3 fMP4 live / 4 TS live).
     pub fn is_recording(&self, record_type: i32) -> bool {
         unsafe { mk_media_source_is_recording(self.0, record_type) != 0 }
     }
 
-    /// 点播场景 seek 到指定毫秒位置。
+    /// Seeks to `stamp_ms` milliseconds (VOD scenarios).
     pub fn seek_to(&self, stamp_ms: u32) -> bool {
         unsafe { mk_media_source_seek_to(self.0, stamp_ms) != 0 }
     }
 
-    /// 点播场景设置播放速度。
+    /// Sets playback speed (VOD scenarios).
     pub fn set_speed(&self, speed: f32) {
         unsafe { mk_media_source_set_speed(self.0, speed) }
     }
 
-    /// 向该源的所有观看者广播 WebRTC datachannel 消息。
+    /// Broadcasts a WebRTC DataChannel message to all viewers of this source.
     pub fn broadcast_msg(&self, msg: &[u8]) -> bool {
         unsafe {
             mk_media_source_broadcast_msg(self.0, msg.as_ptr() as *const c_char, msg.len()) != 0
         }
     }
 
-    /// 同步按名查找源并在闭包内使用（ZLM 在调用栈内同步回调；`MediaSource`
-    /// 引用仅在闭包内有效，需要跨栈使用请在闭包里提取数据或完成操作）。
+    /// Synchronously looks up a source by name and passes it to `cb`.
+    ///
+    /// ZLMediaKit invokes the callback synchronously on the current stack; the `&MediaSource`
+    /// reference is only valid inside `cb`. Extract any needed data within the closure.
     pub fn find<F>(schema: &str, vhost: &str, app: &str, stream: &str, from_mp4: bool, cb: F)
     where
         F: FnOnce(Option<&MediaSource>),
@@ -295,7 +299,8 @@ impl MediaSource {
         }
     }
 
-    /// 同步遍历全部源；过滤条件传 None 表示不过滤。`MediaSource` 引用仅在闭包内有效。
+    /// Synchronously iterates over all matching sources; pass `None` to leave a filter unset.
+    /// The `&MediaSource` reference is only valid inside `cb`.
     pub fn for_each<F>(
         mut cb: F,
         schema: Option<&str>,
@@ -414,42 +419,42 @@ impl Track {
         unsafe { mk_track_audio_sample_bit(self.0) }
     }
 
-    /// track 是否已就绪（sps/pps 等元数据齐全）。
+    /// Returns `true` if the track is ready (SPS/PPS and other metadata are complete).
     pub fn ready(&self) -> bool {
         unsafe { mk_track_ready(self.0) != 0 }
     }
 
-    /// 累计收到的帧数。
+    /// Total number of frames received so far.
     pub fn frames(&self) -> u64 {
         unsafe { mk_track_frames(self.0) }
     }
 
-    /// 时长（点播场景，毫秒）。
+    /// Duration in milliseconds (VOD scenarios).
     pub fn duration(&self) -> u64 {
         unsafe { mk_track_duration(self.0) }
     }
 
-    /// 累计关键帧数（视频 track）。
+    /// Total number of keyframes received (video track).
     pub fn video_key_frames(&self) -> u64 {
         unsafe { mk_track_video_key_frames(self.0) }
     }
 
-    /// GOP 大小（帧数，视频 track）。
+    /// GOP size in frames (video track).
     pub fn video_gop_size(&self) -> i32 {
         unsafe { mk_track_video_gop_size(self.0) }
     }
 
-    /// GOP 间隔（毫秒，视频 track）。
+    /// GOP interval in milliseconds (video track).
     pub fn video_gop_interval_ms(&self) -> i32 {
         unsafe { mk_track_video_gop_interval_ms(self.0) }
     }
 
-    /// 输入一帧到该 track。
+    /// Feeds one frame into this track.
     pub fn input_frame(&self, frame: &Frame) {
         unsafe { mk_track_input_frame(self.0, frame.as_c_ptr()) }
     }
 
-    /// 监听该 track 的帧输出；返回的 tag 用于 [`del_delegate`](Track::del_delegate)。
+    /// Subscribes to frames emitted by this track; pass the returned tag to [`del_delegate`](Track::del_delegate).
     pub fn add_delegate<T>(&self, cb: T) -> TrackDelegateTag
     where
         T: FnMut(Frame) + Send + Sync + 'static,
@@ -468,15 +473,15 @@ impl Track {
         })
     }
 
-    /// 取消 [`add_delegate`](Track::add_delegate) 的帧监听。
+    /// Removes a frame delegate previously registered with [`add_delegate`](Track::add_delegate).
     pub fn del_delegate(&self, tag: TrackDelegateTag) {
         unsafe { mk_track_del_delegate(self.0, tag.0) }
     }
 
-    /// 从 C 回调入参构造（加引用，Drop 时减引用）。
+    /// Constructs a `Track` from a raw C callback argument (increments refcount; decrements on Drop).
     ///
     /// # Safety
-    /// `ptr` 必须是有效的 mk_track（通常为 C 回调入参），且在本调用期间保持存活。
+    /// `ptr` must be a valid `mk_track` (typically a C callback parameter) that stays alive for this call.
     pub(crate) unsafe fn from_raw_ref(ptr: mk_track) -> Self {
         Self(mk_track_ref(ptr))
     }
@@ -498,15 +503,15 @@ impl Drop for Track {
     }
 }
 
-// Track 是引用计数的 shared_ptr 包装，ZLM 侧接口线程安全（add_delegate/
-// input_frame 等在 C++ 层有锁），可跨线程共享。
+// `Track` wraps a reference-counted `shared_ptr` and ZLMediaKit's C++ methods
+// (`add_delegate`, `input_frame`, etc.) synchronize internally, so sharing across threads is safe.
 unsafe impl Send for Track {}
 unsafe impl Sync for Track {}
 
-/// [`Track::add_delegate`] 返回的监听句柄。
+/// Subscription handle returned by [`Track::add_delegate`].
 pub struct TrackDelegateTag(*mut ::std::os::raw::c_void);
 
-// 仅是一个不透明 tag 值，传回 del_delegate 用，跨线程传递安全。
+// Opaque handle passed back to `del_delegate`; safe to move across threads.
 unsafe impl Send for TrackDelegateTag {}
 
 type OnTrackFrameOutCallbackFn = Box<dyn FnMut(Frame) + Send + Sync + 'static>;
@@ -516,7 +521,7 @@ crate::free_boxed_cb!(free_track_frame_out_cb, OnTrackFrameOutCallbackFn);
 extern "C" fn on_track_frame_out(user_data: *mut ::std::os::raw::c_void, frame: mk_frame) {
     crate::ffi_guard(|| unsafe {
         let cb: &mut OnTrackFrameOutCallbackFn = std::mem::transmute(user_data);
-        // 回调入参归调用方所有：加引用交给闭包，Frame Drop 时减引用
+        // Callback parameter is borrowed: retain a ref for the closure; `Frame::drop` releases it.
         cb(Frame::from_raw_ref(frame));
     });
 }
@@ -580,13 +585,13 @@ impl From<mk_auth_invoker> for AuthInvoker {
     }
 }
 
-/// HTTP 文件访问鉴权应答器（`on_http_access` 事件用）。
+/// HTTP file-access authentication responder (used by the `on_http_access` event).
 #[derive(Debug)]
 pub struct HttpAccessPathInvoker(mk_http_access_path_invoker, bool);
 
 impl HttpAccessPathInvoker {
-    /// 放行本次访问：`access_path` 为允许访问的根目录（空串用默认），
-    /// `cookie_life_second` 为鉴权 cookie 有效期（秒）。
+    /// Allows access: `access_path` is the permitted root directory (empty string uses default)
+    /// and `cookie_life_second` is the auth cookie lifetime in seconds.
     pub fn allow(&self, access_path: &str, cookie_life_second: i32) {
         let access_path = const_str_to_ptr!(access_path);
         unsafe {
@@ -599,11 +604,16 @@ impl HttpAccessPathInvoker {
         }
     }
 
-    /// 拒绝本次访问，`err_msg` 为错误提示；`cookie_life_second` 内相同 cookie 不再触发鉴权。
+    /// Denies access with `err_msg`; requests bearing the same cookie skip re-auth for `cookie_life_second`.
     pub fn deny(&self, err_msg: &str, cookie_life_second: i32) {
         let err_msg = const_str_to_ptr!(err_msg);
         unsafe {
-            mk_http_access_path_invoker_do(self.0, err_msg.as_ptr(), ptr::null(), cookie_life_second)
+            mk_http_access_path_invoker_do(
+                self.0,
+                err_msg.as_ptr(),
+                ptr::null(),
+                cookie_life_second,
+            )
         }
     }
 }
@@ -859,19 +869,27 @@ pub(crate) extern "C" fn on_user_data_free(_user_data: *mut std::os::raw::c_void
     // do nothing
 }
 
-/// ZLM 引用计数缓冲（mk_buffer）。Clone 加引用、Drop 减引用。
+/// Reference-counted ZLMediaKit buffer (`mk_buffer`). `Clone` increments refcount; `Drop` decrements.
 pub struct Buffer(mk_buffer);
 
 impl Buffer {
-    /// 拷贝构造：把 `data` 复制进 ZLM 缓冲。
+    /// Copies `data` into a newly allocated ZLMediaKit buffer.
     pub fn from_slice(data: &[u8]) -> Self {
-        Self(unsafe {
-            mk_buffer_from_char(data.as_ptr() as *const c_char, data.len(), None, null_mut())
-        })
+        // When `len == 0`, ZLMediaKit's `mk_buffer_from_char` calls `strlen(data)`;
+        // pass a NUL-terminated static byte so empty slices never read out of bounds.
+        let (ptr, len) = if data.is_empty() {
+            (c"".as_ptr(), 0)
+        } else {
+            (data.as_ptr() as *const c_char, data.len())
+        };
+        Self(unsafe { mk_buffer_from_char(ptr, len, None, null_mut()) })
     }
 
-    /// 零拷贝构造：ZLM 释放缓冲时回收 Arc。
+    /// Zero-copy constructor: drops the `Arc` when ZLMediaKit releases the buffer.
     pub fn from_arc(data: std::sync::Arc<[u8]>) -> Self {
+        if data.is_empty() {
+            return Self::from_slice(&[]);
+        }
         unsafe extern "C" fn release_arc(
             user_data: *mut ::std::os::raw::c_void,
             _data: *mut ::std::os::raw::c_void,
@@ -911,11 +929,12 @@ impl Buffer {
         self.len() == 0
     }
 
-    /// 从 C 回调入参构造（加引用，Drop 时减引用）。
+    /// Constructs a `Buffer` from a raw C callback argument (increments refcount; decrements on Drop).
     ///
     /// # Safety
-    /// `ptr` 必须是有效的 mk_buffer 且在本调用期间保持存活；C 侧若传的是
-    /// 栈上 shared_ptr 的地址（如 FrameMerger 回调），必须在回调栈内调用。
+    /// `ptr` must be a valid `mk_buffer` that stays alive for this call. When C passes the
+    /// address of a stack-allocated `shared_ptr` (e.g. `FrameMerger` or `TcpSession` data
+    /// callbacks), this must be called synchronously inside the callback stack frame.
     pub(crate) unsafe fn from_raw_ref(ptr: mk_buffer) -> Self {
         Self(mk_buffer_ref(ptr))
     }
@@ -937,11 +956,12 @@ impl Drop for Buffer {
     }
 }
 
-// 引用计数的不可变缓冲：数据只读、ref/unref 原子，可跨线程共享。
+// Reference-counted immutable buffer: data is read-only and ref/unref are atomic.
 unsafe impl Send for Buffer {}
 unsafe impl Sync for Buffer {}
 
-/// HTTP 应答 body（[`crate::event::HttpResponseInvoker`] 使用）。
+/// HTTP payload body used by [`crate::event::HttpResponseInvoker`] and
+/// [`crate::httpclient::HttpRequester`].
 pub struct HttpBody(mk_http_body);
 
 impl HttpBody {
@@ -960,6 +980,19 @@ impl HttpBody {
         Self(unsafe { mk_http_body_from_file(file_path.as_ptr()) })
     }
 
+    /// Builds a `multipart/form-data` body from `(key, value)` form fields and a file path.
+    pub fn from_multi_form(fields: &[(&str, &str)], file_path: &str) -> Self {
+        let mut cstrs = Vec::with_capacity(fields.len() * 2);
+        for (k, v) in fields {
+            cstrs.push(const_str_to_ptr!(*k));
+            cstrs.push(const_str_to_ptr!(*v));
+        }
+        let mut ptrs: Vec<*const c_char> = cstrs.iter().map(|s| s.as_ptr()).collect();
+        ptrs.push(ptr::null());
+        let file_path = const_str_to_ptr!(file_path);
+        Self(unsafe { mk_http_body_from_multi_form(ptrs.as_mut_ptr(), file_path.as_ptr()) })
+    }
+
     pub(crate) fn inner(&self) -> mk_http_body {
         self.0
     }
@@ -971,6 +1004,5 @@ impl Drop for HttpBody {
     }
 }
 
-// shared_ptr 包装、构造后只被 invoker 消费一次，可跨线程移动；无共享可变
-// 状态访问接口，故不实现 Sync 也够用。
+// Wraps a shared_ptr and exposes no shared mutable state, so `Send` alone suffices.
 unsafe impl Send for HttpBody {}

@@ -28,7 +28,7 @@ impl EnvInitBuilder {
         self
     }
 
-    /// 设置日志级别
+    /// Sets the log level.
     ///
     /// - 0: Trace
     /// - 1: Debug
@@ -41,22 +41,21 @@ impl EnvInitBuilder {
         self
     }
 
-    /// 设置日志输出方式
+    /// Sets the log output mask (`LOG_CONSOLE`, `LOG_FILE`, `LOG_CALLBACK`).
     ///
-    /// - 0: 输出到控制台
-    /// - 2: 输出到文件
-    /// - 4: 输出到回调方法
+    /// - `1` (`LOG_CONSOLE`): console output
+    /// - `2` (`LOG_FILE`): file output
+    /// - `4` (`LOG_CALLBACK`): `on_log` event callback
     ///
-    /// example:
-    ///  三种方式全部输出，使用 0 ｜ 2 ｜ 4
+    /// Example: combine all three with `1 | 2 | 4`.
     ///
     pub fn log_mask(mut self, log_mask: i32) -> Self {
         self.0.log_mask = log_mask;
         self
     }
 
-    /// 文件日志保存路径,路径可以不存在(内部可以创建文件夹)
-    /// 默认设置为NULL关闭日志输出至文件
+    /// Directory path for log files (created automatically if missing).
+    /// Defaults to NULL (file logging disabled).
     ///
     pub fn log_file_path(mut self, log_file_path: &str) -> Self {
         let log_file_path = const_str_to_ptr!(log_file_path);
@@ -64,8 +63,8 @@ impl EnvInitBuilder {
         self
     }
 
-    /// 文件日志保存天数
-    /// 默认设置为0关闭日志文件
+    /// Number of days to retain log files.
+    /// Defaults to 0 (file logging disabled).
     ///
     pub fn log_file_days(mut self, log_file_days: i32) -> Self {
         self.0.log_file_days = log_file_days;
@@ -123,13 +122,12 @@ static EVN_INI: Lazy<Mutex<EnvIni>> = Lazy::new(|| Mutex::new(EnvIni(unsafe { mk
 pub struct EnvIni(mk_ini);
 
 impl EnvIni {
-    /// 创建ini配置对象
+    /// Creates a new ini configuration object.
     pub fn new() -> Self {
         Self(unsafe { mk_ini_create() })
     }
 
-    /// 创建ini配置对象
-    /// 全局默认ini配置，请勿用mk_ini_release释放它
+    /// Returns the global default ini configuration (must not be released via `mk_ini_release`).
     ///
     pub fn global() -> &'static Mutex<EnvIni> {
         &EVN_INI
@@ -157,42 +155,42 @@ impl EnvIni {
     }
 
     pub fn dump(&self) -> String {
-        unsafe { const_ptr_to_string!(mk_ini_dump_string(self.0)) }
+        unsafe { crate::c_str_to_string_and_free(mk_ini_dump_string(self.0)) }
     }
 
-    /// 从 ini 格式文本加载（合并进当前配置）。
+    /// Loads ini-formatted text (merging into the current configuration).
     pub fn load_string(&self, ini_text: &str) {
         let ini_text = const_str_to_ptr!(ini_text);
         unsafe { mk_ini_load_string(self.0, ini_text.as_ptr()) }
     }
 
-    /// 从 ini 文件加载（合并进当前配置）。
+    /// Loads an ini file (merging into the current configuration).
     pub fn load_file(&self, path: &str) {
         let path = const_str_to_ptr!(path);
         unsafe { mk_ini_load_file(self.0, path.as_ptr()) }
     }
 
-    /// 把当前配置写出到文件。
+    /// Writes the current configuration to a file.
     pub fn dump_file(&self, path: &str) {
         let path = const_str_to_ptr!(path);
         unsafe { mk_ini_dump_file(self.0, path.as_ptr()) }
     }
 }
 
-/// 设置全局配置项（等价于修改全局 ini 后生效）。
+/// Sets a global configuration option (equivalent to updating the global ini).
 pub fn set_global_option(key: &str, val: &str) {
     let key = const_str_to_ptr!(key);
     let val = const_str_to_ptr!(val);
     unsafe { mk_set_option(key.as_ptr(), val.as_ptr()) }
 }
 
-/// 读取全局配置项。
+/// Reads a global configuration option.
 pub fn get_global_option(key: &str) -> String {
     let key = const_str_to_ptr!(key);
     unsafe { const_ptr_to_string!(mk_get_option(key.as_ptr())) }
 }
 
-/// 设置日志文件切割参数（单文件最大 MB 数、最大文件个数）。
+/// Sets log file rotation parameters (max file size in MB and max file count).
 pub fn set_log(file_max_size_mb: i32, file_max_count: i32) {
     unsafe { mk_set_log(file_max_size_mb, file_max_count) }
 }
@@ -204,11 +202,11 @@ crate::free_boxed_cb!(free_statistic_cb, OnStatisticCallbackFn);
 extern "C" fn on_get_statistic(user_data: *mut ::std::os::raw::c_void, ini: mk_ini) {
     crate::ffi_guard(|| unsafe {
         let cb: &mut OnStatisticCallbackFn = std::mem::transmute(user_data);
-        cb(const_ptr_to_string!(mk_ini_dump_string(ini)));
+        cb(crate::c_str_to_string_and_free(mk_ini_dump_string(ini)));
     });
 }
 
-/// 获取服务器内存/对象统计，结果为 ini dump 文本，经回调返回（可能异步触发）。
+/// Queries server memory and object statistics, returned as an ini dump string via `cb` (may fire asynchronously).
 pub fn get_statistic<T>(cb: T)
 where
     T: FnMut(String) + Send + Sync + 'static,

@@ -1,25 +1,25 @@
-//! FFmpeg 解码/像素转换（mk_transcode.h）安全包装。
+//! Safe wrappers for FFmpeg decoding and pixel-format conversion (`mk_transcode.h`).
 //!
-//! 需要 ZLMediaKit 编译时开启 `ENABLE_FFMPEG`，否则 `libmk_api` 不导出本模块
-//! 依赖的符号（源码里无 stub 分支），最终链接可执行文件时会失败——因此整个
-//! 模块在 `transcode` feature 后面（默认关闭）。预编译下载产物未开 FFmpeg，
-//! 使用本模块需自备 FFmpeg 版 ZLM（`ZLM_DIR` 指向本地安装或源码构建）。
+//! Requires ZLMediaKit built with `ENABLE_FFMPEG`; otherwise `libmk_api` does not export
+//! these symbols (there are no stubs in upstream source) and linking executables fails.
+//! Therefore this module is gated behind the opt-in `transcode` feature.
 
 use rszlm_sys::*;
 
 use crate::{box_to_mut_void_ptr, frame::Frame, obj::Track};
 
-/// FFmpeg 解码器（mk_decoder）。
+/// FFmpeg decoder (`mk_decoder`).
 ///
-/// 输入 [`Frame`]（压缩帧），解码结果以 [`FramePix`] 从 [`on_decode`](Decoder::on_decode)
-/// 回调吐出。
+/// Accepts compressed [`Frame`]s and emits decoded [`FramePix`] values through
+/// [`on_decode`](Decoder::on_decode).
 pub struct Decoder {
     ctx: mk_decoder,
     flush_on_drop: bool,
 }
 
 impl Decoder {
-    /// 创建解码器；`thread_num` 为 0 时自动。失败（如 codec 不支持）返回 None。
+    /// Creates a decoder; `thread_num == 0` selects the count automatically.
+    /// Returns `None` on failure (e.g. unsupported codec).
     pub fn new(track: &Track, thread_num: i32) -> Option<Self> {
         let ctx = unsafe { mk_decoder_create(track.inner(), thread_num) };
         (!ctx.is_null()).then_some(Self {
@@ -28,9 +28,9 @@ impl Decoder {
         })
     }
 
-    /// 创建解码器并指定偏好的 ffmpeg codec 名列表（越靠前优先级越高，例如
-    /// `["libopenh264", "h264_nvdec"]`）；codec 不存在或与 track 类型不匹配时
-    /// 回退 ZLM 内部默认列表。
+    /// Creates a decoder with an ordered list of preferred FFmpeg codec names
+    /// (highest priority first, e.g. `["libopenh264", "h264_nvdec"]`); falls back to
+    /// ZLMediaKit's default list if a codec is unavailable or incompatible with `track`.
     pub fn with_codec_preference(
         track: &Track,
         thread_num: i32,
@@ -49,13 +49,15 @@ impl Decoder {
         })
     }
 
-    /// Drop 时是否等待所有帧解码完成（默认 false：立即释放，可能丢弃在途帧）。
+    /// Configures whether `Drop` waits for buffered frames to finish decoding
+    /// (default `false`: releases immediately, potentially dropping queued frames).
     pub fn set_flush_on_drop(&mut self, flush: bool) {
         self.flush_on_drop = flush;
     }
 
-    /// 解码一帧。`async_` 为 true 时异步解码（结果从 [`on_decode`](Decoder::on_decode)
-    /// 回调吐出）；`enable_merge` 把相同时间戳的 slice 合并后再送解码器（部分流需要）。
+    /// Decodes one frame. When `async_` is `true`, decoding runs asynchronously and emits
+    /// results via [`on_decode`](Decoder::on_decode); `enable_merge` merges slices sharing
+    /// the same timestamp before feeding the decoder (needed by some streams).
     pub fn decode(&self, frame: &Frame, async_: bool, enable_merge: bool) {
         unsafe {
             mk_decoder_decode(
@@ -67,12 +69,12 @@ impl Decoder {
         }
     }
 
-    /// 设置异步解码最大帧缓存积压数。
+    /// Sets the maximum queued frame count for asynchronous decoding.
     pub fn set_max_async_frame_size(&self, size: usize) {
         unsafe { mk_decoder_set_max_async_frame_size(self.ctx, size) }
     }
 
-    /// 设置解码输出回调（在 ZLM 解码线程上触发）。
+    /// Sets the decoded-frame callback (invoked on ZLMediaKit's decoder thread).
     pub fn on_decode<T>(&self, cb: T)
     where
         T: FnMut(FramePix) + Send + Sync + 'static,
@@ -91,7 +93,7 @@ impl Decoder {
         }
     }
 
-    /// FFmpeg 原始 `AVCodecContext` 逃生舱（只读指针，生命周期同本解码器）。
+    /// Escape hatch returning the raw FFmpeg `AVCodecContext` pointer (valid for this decoder's lifetime).
     pub fn av_codec_context(&self) -> *const AVCodecContext {
         unsafe { mk_decoder_get_context(self.ctx) }
     }
@@ -103,8 +105,8 @@ impl Drop for Decoder {
     }
 }
 
-// 解码器可跨线程移动（ZLM 内部 shared_ptr 管理）；但 mk_decoder_decode 的同步
-// 路径不保证可并发重入，故只实现 Send 不实现 Sync。
+// The inner object can be moved across threads (`shared_ptr`-managed in C++),
+// but synchronous `mk_decoder_decode` is not reentrant-safe, so implement `Send` without `Sync`.
 unsafe impl Send for Decoder {}
 
 type OnDecodeCallbackFn = Box<dyn FnMut(FramePix) + Send + Sync + 'static>;
@@ -114,29 +116,28 @@ crate::free_boxed_cb!(free_on_decode_cb, OnDecodeCallbackFn);
 extern "C" fn on_decode_frame(user_data: *mut ::std::os::raw::c_void, frame: mk_frame_pix) {
     crate::ffi_guard(|| unsafe {
         let cb: &mut OnDecodeCallbackFn = std::mem::transmute(user_data);
-        // 回调入参归调用方所有：加一个引用交给闭包，FramePix Drop 时减引用
+        // Callback argument is borrowed: retain a ref for the closure; `FramePix::drop` releases it.
         cb(FramePix(mk_frame_pix_ref(frame)));
     });
 }
 
-/// 解码后的像素帧（引用计数；Clone 加引用、Drop 减引用）。
+/// Decoded pixel frame (reference-counted; `Clone` increments refcount, `Drop` decrements).
 pub struct FramePix(mk_frame_pix);
 
 impl FramePix {
-    /// 从 FFmpeg `AVFrame` 构造（ZLM 侧会对 AVFrame 加引用）。
+    /// Constructs from an FFmpeg `AVFrame` (ZLMediaKit retains a reference to `frame`).
     ///
     /// # Safety
-    /// `frame` 必须是有效的 `AVFrame` 指针。
+    /// `frame` must be a valid `AVFrame` pointer.
     pub unsafe fn from_av_frame(frame: *mut AVFrame) -> Option<Self> {
         let p = mk_frame_pix_from_av_frame(frame);
         (!p.is_null()).then_some(Self(p))
     }
 
-    /// 无内存拷贝地从平面缓冲构造。
+    /// Zero-copy construction from planar buffers.
     ///
     /// # Safety
-    /// `plane_data` 中每个 `mk_buffer` 必须有效，`line_size` 与其一一对应
-    /// （长度不小于 `plane_data`）。
+    /// Each `mk_buffer` in `plane_data` must be valid, and `line_size.len() >= plane_data.len()`.
     pub unsafe fn from_planes(plane_data: &mut [mk_buffer], line_size: &mut [i32]) -> Option<Self> {
         assert!(line_size.len() >= plane_data.len());
         let p = mk_frame_pix_from_buffer(
@@ -147,7 +148,7 @@ impl FramePix {
         (!p.is_null()).then_some(Self(p))
     }
 
-    /// FFmpeg 原始 `AVFrame` 逃生舱（生命周期同本帧引用）。
+    /// Escape hatch returning the raw FFmpeg `AVFrame` pointer (valid for this `FramePix` ref).
     pub fn av_frame(&self) -> *mut AVFrame {
         unsafe { mk_frame_pix_get_av_frame(self.0) }
     }
@@ -160,7 +161,7 @@ impl FramePix {
         unsafe { mk_get_av_frame_height(self.av_frame()) }
     }
 
-    /// `AVPixelFormat` 值（如 AV_PIX_FMT_BGR24 == 3）。
+    /// `AVPixelFormat` integer value (e.g. `AV_PIX_FMT_BGR24 == 3`).
     pub fn format(&self) -> i32 {
         unsafe { mk_get_av_frame_format(self.av_frame()) }
     }
@@ -193,29 +194,29 @@ impl FramePix {
         unsafe { mk_set_av_frame_pts(self.av_frame(), pts) }
     }
 
-    /// 第 `plane` 平面的数据指针（有效字节数由像素格式、line_size 与高度决定，
-    /// 解引用需调用方保证 `plane` 合法）。
+    /// Data pointer for `plane` (valid byte extent depends on pixel format, `line_size`, and height;
+    /// callers dereferencing must ensure `plane` is in bounds).
     pub fn plane_data(&self, plane: usize) -> *mut u8 {
         unsafe { *mk_get_av_frame_data(self.av_frame()).add(plane) }
     }
 
-    /// 第 `plane` 平面的 line size。
+    /// Line size (stride) in bytes for `plane`.
     pub fn line_size(&self, plane: usize) -> i32 {
         unsafe { *mk_get_av_frame_line_size(self.av_frame()).add(plane) }
     }
 
-    /// 替换第 `plane` 平面的数据指针。
+    /// Replaces the data pointer for `plane`.
     ///
     /// # Safety
-    /// `data` 的生命周期必须覆盖本帧的所有使用；`plane` 必须合法。
+    /// `data` must outlive all uses of this frame, and `plane` must be in bounds.
     pub unsafe fn set_plane_data(&self, data: *mut u8, plane: i32) {
         mk_set_av_frame_data(self.av_frame(), data, plane)
     }
 
-    /// 替换第 `plane` 平面的 line size。
+    /// Replaces the line size for `plane`.
     ///
     /// # Safety
-    /// `plane` 必须合法，且与数据布局一致。
+    /// `plane` must be in bounds and `line_size` must match the buffer layout.
     pub unsafe fn set_line_size(&self, line_size: i32, plane: i32) {
         mk_set_av_frame_line_size(self.av_frame(), line_size, plane)
     }
@@ -233,30 +234,30 @@ impl Drop for FramePix {
     }
 }
 
-// 引用计数的共享帧，跨线程传递安全；只读访问器不修改共享状态，但 set_* 无同步，
-// 故只实现 Send 不实现 Sync。
+// Reference-counted frame safe to send across threads; `set_*` mutators are unsynchronized,
+// so implement `Send` without `Sync`.
 unsafe impl Send for FramePix {}
 
-/// ffmpeg `SwsContext`（像素格式/尺寸转换）包装。
+/// FFmpeg `SwsContext` wrapper for pixel-format and resolution conversion.
 pub struct SwsScale(mk_swscale);
 
 impl SwsScale {
-    /// `output` 为 `AVPixelFormat` 值（如 AV_PIX_FMT_BGR24 == 3）；
-    /// `width`/`height` 置 0 表示与输入一致。
+    /// `output` is an `AVPixelFormat` integer (e.g. `AV_PIX_FMT_BGR24 == 3`);
+    /// `width`/`height` set to `0` keep the input dimensions.
     pub fn new(output: i32, width: i32, height: i32) -> Self {
         Self(unsafe { mk_swscale_create(output, width, height) })
     }
 
-    /// 转换并返回新帧；失败返回 None。
+    /// Converts `frame` and returns a new [`FramePix`], or `None` on failure.
     pub fn convert(&self, frame: &FramePix) -> Option<FramePix> {
         let p = unsafe { mk_swscale_input_frame2(self.0, frame.0) };
         (!p.is_null()).then_some(FramePix(p))
     }
 
-    /// 转换到调用方提供的缓冲。返回 `sws_scale()` 的输出 slice 高度。
+    /// Converts `frame` into the caller-provided output buffer. Returns `sws_scale()` output slice height.
     ///
     /// # Safety
-    /// `out` 必须指向足以容纳目标格式整帧数据的缓冲。
+    /// `out` must point to a buffer large enough for a full frame in the target format.
     pub unsafe fn convert_into(&self, frame: &FramePix, out: *mut u8) -> i32 {
         mk_swscale_input_frame(self.0, frame.0, out)
     }
@@ -268,5 +269,5 @@ impl Drop for SwsScale {
     }
 }
 
-// SwsContext 不支持并发调用：只 Send 不 Sync。
+// `SwsContext` is not thread-safe for concurrent calls: `Send` only, not `Sync`.
 unsafe impl Send for SwsScale {}

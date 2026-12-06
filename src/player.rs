@@ -55,7 +55,7 @@ impl ProxyPlayer {
         }
     }
 
-    /// 拉流结果回调 `(err, what, sys_err)`，err == 0 表示成功；重试也会触发。
+    /// Stream-pull result callback `(err, what, sys_err)`, where `err == 0` indicates success; also fires on retries.
     pub fn on_play_result<T>(&self, cb: T)
     where
         T: FnMut(i32, String, i32) + Send + Sync + 'static,
@@ -128,9 +128,9 @@ impl ProxyPlayerBuilder {
     /// Add option
     /// key:
     ///     - net_adapter
-    ///     - rtp_type：rtsp播放方式:RTP_TCP = 0, RTP_UDP = 1, RTP_MULTICAST = 2
-    ///     - rtsp_user： rtsp播放用户名
-    ///     - rtsp_pwd： rtsp播放密码
+    ///     - rtp_type: RTSP transport mode: RTP_TCP = 0, RTP_UDP = 1, RTP_MULTICAST = 2
+    ///     - rtsp_user: RTSP username
+    ///     - rtsp_pwd: RTSP password
     ///     - protocol_timeout_ms
     ///     - media_timeout_ms
     ///     - beat_interval_ms
@@ -140,14 +140,15 @@ impl ProxyPlayerBuilder {
         self
     }
 
-    /// 拉流失败重试次数；-1 为一直重试（对应 create3/create4）。
+    /// Number of pull retry attempts on failure; `-1` retries forever (maps to `create3`/`create4`).
     pub fn retry_count(mut self, retry_count: i32) -> Self {
         self.retry_count = Some(retry_count);
         self
     }
 
-    /// 以 ini 配置创建（对应 create2/create4）。注意此路径下 hls/mp4 开关等
-    /// 都从 ini 里取（enable_hls/enable_mp4 …），`hls_enabled`/`mp4_enabled` 字段不生效。
+    /// Creates the proxy player with an `EnvIni` configuration (maps to `create2`/`create4`).
+    /// Note that in this mode `enable_hls`/`enable_mp4`/etc. are read from `ini`, and
+    /// `hls_enabled`/`mp4_enabled` on the builder are ignored.
     pub fn ini(mut self, ini: EnvIni) -> Self {
         self.ini = Some(ini);
         self
@@ -159,12 +160,18 @@ impl ProxyPlayerBuilder {
             let app = const_str_to_ptr!(self.app);
             let stream = const_str_to_ptr!(self.stream);
             match (&self.ini, self.retry_count) {
-                (Some(ini), retry) => mk_proxy_player_create4(
+                (Some(ini), Some(retry)) => mk_proxy_player_create4(
                     vhost.as_ptr(),
                     app.as_ptr(),
                     stream.as_ptr(),
                     *ini.as_ref(),
-                    retry.unwrap_or(-1),
+                    retry,
+                ),
+                (Some(ini), None) => mk_proxy_player_create2(
+                    vhost.as_ptr(),
+                    app.as_ptr(),
+                    stream.as_ptr(),
+                    *ini.as_ref(),
                 ),
                 (None, Some(retry)) => mk_proxy_player_create3(
                     vhost.as_ptr(),
@@ -210,9 +217,9 @@ extern "C" fn proxy_player_on_close(
     });
 }
 
-/// 拉流播放器（mk_player）：拉取 rtsp/rtmp/hls 等 url，从
-/// [`on_result`](Player::on_result) 拿到 [`Track`] 后用
-/// [`Track::add_delegate`](crate::obj::Track::add_delegate) 消费帧数据。
+/// Stream-pull player (`mk_player`): pulls RTSP/RTMP/HLS URLs, receives [`Track`]s in
+/// [`on_result`](Player::on_result), and consumes frames via
+/// [`Track::add_delegate`](crate::obj::Track::add_delegate).
 pub struct Player(mk_player);
 
 impl Player {
@@ -221,62 +228,63 @@ impl Player {
         Self(unsafe { mk_player_create() })
     }
 
-    /// 播放前设置选项，key 同 ProxyPlayer（net_adapter/rtp_type/rtsp_user/rtsp_pwd/
-    /// protocol_timeout_ms/media_timeout_ms/beat_interval_ms/wait_track_ready 等）。
+    /// Sets an option before playback; keys match `ProxyPlayer` (`net_adapter`, `rtp_type`,
+    /// `rtsp_user`, `rtsp_pwd`, `protocol_timeout_ms`, `media_timeout_ms`, `beat_interval_ms`,
+    /// `wait_track_ready`, etc.).
     pub fn set_option(&self, key: &str, val: &str) {
         let key = const_str_to_ptr!(key);
         let val = const_str_to_ptr!(val);
         unsafe { mk_player_set_option(self.0, key.as_ptr(), val.as_ptr()) }
     }
 
-    /// 开始播放 url（可多次调用实现重连）。
+    /// Starts playing `url` (can be called again to reconnect).
     pub fn play(&self, url: &str) {
         let url = const_str_to_ptr!(url);
         unsafe { mk_player_play(self.0, url.as_ptr()) }
     }
 
-    /// 暂停/恢复（点播场景）。
+    /// Pauses or resumes playback (VOD scenarios).
     pub fn pause(&self, pause: bool) {
         unsafe { mk_player_pause(self.0, pause as i32) }
     }
 
-    /// 倍速播放（点播场景），0.5/1.0/2.0…
+    /// Sets playback speed (VOD scenarios), e.g. 0.5, 1.0, 2.0.
     pub fn speed(&self, speed: f32) {
         unsafe { mk_player_speed(self.0, speed) }
     }
 
-    /// 按进度比例 seek（0.0 ~ 1.0，点播场景）。
+    /// Seeks by normalized progress (`0.0..=1.0`, VOD scenarios).
     pub fn seek_to(&self, progress: f32) {
         unsafe { mk_player_seekto(self.0, progress) }
     }
 
-    /// 按秒位置 seek（点播场景）。
+    /// Seeks to a position in seconds (VOD scenarios).
     pub fn seek_to_pos(&self, pos_seconds: i32) {
         unsafe { mk_player_seekto_pos(self.0, pos_seconds) }
     }
 
-    /// 总时长（秒）；直播返回 0。
+    /// Total duration in seconds (`0.0` for live streams).
     pub fn duration(&self) -> f32 {
         unsafe { mk_player_duration(self.0) }
     }
 
-    /// 播放进度比例（0.0 ~ 1.0）。
+    /// Current playback progress ratio (`0.0..=1.0`).
     pub fn progress(&self) -> f32 {
         unsafe { mk_player_progress(self.0) }
     }
 
-    /// 播放进度位置（秒）。
+    /// Current playback position in seconds.
     pub fn progress_pos(&self) -> i32 {
         unsafe { mk_player_progress_pos(self.0) }
     }
 
-    /// 丢包率，仅 rtsp 播放时有效；`track_type` 0 视频 / 1 音频。
-    /// 无对应 track 或未知时返回负值（无效）。
+    /// Packet loss rate (valid for RTSP playback only); `track_type`: 0 video / 1 audio.
+    /// Returns a negative value when the track is missing or unknown.
     pub fn loss_rate(&self, track_type: i32) -> f32 {
         unsafe { mk_player_loss_rate(self.0, track_type) }
     }
 
-    /// 播放结果回调 `(err_code, err_msg, tracks)`：err_code == 0 时携带可用 Track。
+    /// Playback result callback `(err_code, err_msg, tracks)`: `tracks` are populated when `err_code == 0`.
     pub fn on_result<T>(&self, cb: T)
     where
         T: FnMut(i32, String, Vec<Track>) + Send + Sync + 'static,
@@ -292,7 +300,7 @@ impl Player {
         }
     }
 
-    /// 播放中断回调 `(err_code, err_msg, tracks)`。
+    /// Playback shutdown/interruption callback `(err_code, err_msg, tracks)`.
     pub fn on_shutdown<T>(&self, cb: T)
     where
         T: FnMut(i32, String, Vec<Track>) + Send + Sync + 'static,
@@ -315,8 +323,8 @@ impl Drop for Player {
     }
 }
 
-// ZLM MediaPlayer 的 C API（play/pause/seek 等）内部转发到 poller 线程执行，
-// 跨线程调用安全，与 Media/ProxyPlayer 同等对待。
+// ZLMediaKit MediaPlayer's C API (play/pause/seek, etc.) marshals calls onto its poller
+// thread internally, so cross-thread use is safe like `Media`/`ProxyPlayer`.
 unsafe impl Send for Player {}
 unsafe impl Sync for Player {}
 
@@ -338,7 +346,7 @@ extern "C" fn on_player_event(
             for i in 0..track_count.max(0) as usize {
                 let t = *tracks.add(i);
                 if !t.is_null() {
-                    // 回调入参归调用方所有：加引用交给闭包，Track Drop 时减引用
+                    // Callback parameter is borrowed: retain a ref for the closure; `Track::drop` releases it.
                     list.push(Track::from_raw_ref(t));
                 }
             }

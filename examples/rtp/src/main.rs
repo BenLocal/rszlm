@@ -7,14 +7,14 @@ use rszlm::{
     server::{rtp_get_info, RtpServerBuilder, RtpServerTcpMode},
 };
 
-/// GB28181 RTP 收流 + 可选级联转发示例。
+/// GB28181 RTP ingest + optional cascade forwarding example.
 ///
-/// 用法: rtp [port] [stream_id] [tcp_mode] [multiplex] [forward_ip:forward_port]
-///   port       监听端口，0 或省略为随机
-///   stream_id  绑定的流 id，默认 "rtp_test"
-///   tcp_mode   0 纯UDP / 1 TCP被动(默认) / 2 TCP主动
-///   multiplex  1 开启单端口多路复用(按 SSRC 区分)，默认 0
-///   forward    可选；流注册后把它以 ps-rtp 转发到该地址（udp 主动）
+/// Usage: rtp [port] [stream_id] [tcp_mode] [multiplex] [forward_ip:forward_port]
+///   port       Listening port (0 or omitted for random)
+///   stream_id  Bound stream ID (default "rtp_test")
+///   tcp_mode   0 UDP only / 1 TCP passive (default) / 2 TCP active
+///   multiplex  1 enable single-port multiplexing by SSRC (default 0)
+///   forward    Optional; forward registered stream via PS-RTP to this address (UDP active)
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let port: u16 = args.next().map(|s| s.parse()).transpose()?.unwrap_or(0);
@@ -57,9 +57,12 @@ fn main() -> anyhow::Result<()> {
         let want_stream = stream_id.clone();
         EVENTS.write().unwrap().on_media_changed(move |msg| {
             if let rszlm::event::MediaChangedMessage::Regist(source) = msg {
-                // 每路流会以 rtsp/rtmp/... 多 schema 注册，只在 rtsp 上转发一次
+                // Each stream registers under multiple schemas (rtsp/rtmp/...); forward once on rtsp.
                 if source.schema() == "rtsp" && source.stream() == want_stream {
-                    println!("[{}] 已注册，开始转发到 {}:{}", want_stream, fwd_ip, fwd_port);
+                    println!(
+                        "[{}] 已注册，开始转发到 {}:{}",
+                        want_stream, fwd_ip, fwd_port
+                    );
                     source.start_send_rtp(
                         &fwd_ip,
                         fwd_port,
@@ -67,7 +70,9 @@ fn main() -> anyhow::Result<()> {
                         RtpSendConType::UdpActive,
                         None,
                         |local_port, err, msg| {
-                            println!("startSendRtp 结果: local_port={local_port} err={err} msg={msg}");
+                            println!(
+                                "startSendRtp 结果: local_port={local_port} err={err} msg={msg}"
+                            );
                         },
                     );
                 }
@@ -80,7 +85,12 @@ fn main() -> anyhow::Result<()> {
         match rtp_get_info("rtp", &stream_id) {
             Some(info) if info.exist => println!(
                 "[{}] 收流中: peer {}:{} -> local {}:{} ({})",
-                stream_id, info.peer_ip, info.peer_port, info.local_ip, info.local_port, info.identifier
+                stream_id,
+                info.peer_ip,
+                info.peer_port,
+                info.local_ip,
+                info.local_port,
+                info.identifier
             ),
             _ => println!("[{stream_id}] 暂无 rtp 推流"),
         }

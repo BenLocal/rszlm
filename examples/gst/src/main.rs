@@ -35,8 +35,8 @@ fn run_test_video() {
     let src = gstreamer::ElementFactory::make("videotestsrc")
         .property_from_str("pattern", "ball")
         .property_from_str("is-live", "true")
-        //    .property("key-int-max", 30) // 每30帧一个关键帧
-        // .property("bframes", 0) // 禁用B帧，简化时间戳处理
+        //    .property("key-int-max", 30) // Keyframe every 30 frames
+        // .property("bframes", 0) // Disable B-frames to simplify timestamp handling
         .build()
         .expect("Failed to create videotestsrc element");
 
@@ -47,15 +47,15 @@ fn run_test_video() {
         .build()
         .expect("Failed to create x264enc element");
     let parse = gstreamer::ElementFactory::make("h264parse")
-        .property("config-interval", -1i32) // 每个IDR前插入SPS/PPS
+        .property("config-interval", -1i32) // Insert SPS/PPS before every IDR frame
         .build()
         .expect("Failed to create h264parse element");
     let capsfilter = gstreamer::ElementFactory::make("capsfilter")
         .property(
             "caps",
             gstreamer::Caps::builder("video/x-h264")
-                .field("stream-format", "byte-stream") // 关键：Annex-B格式
-                .field("alignment", "au") // 访问单元对齐
+                .field("stream-format", "byte-stream") // Annex-B format
+                .field("alignment", "au") // Access-unit alignment
                 .build(),
         )
         .build()
@@ -69,7 +69,6 @@ fn run_test_video() {
         )
         .build();
 
-    
     std::fs::remove_file("output.h264").ok();
 
     let media = Arc::new(Media::new(
@@ -108,10 +107,10 @@ fn run_test_video() {
                         let dts_ms = (dts.nseconds().saturating_sub(start_offset)) / 1_000_000;
                         let pts_ms = (pts.nseconds().saturating_sub(start_offset)) / 1_000_000;
                         let duration_ms = duration.nseconds() / 1_000_000;
-                                    
-                        // 动态更新 media track 信息
+
+                        // Dynamically initialize media track info once
                         if !track_initialized {
-                            // 获取视频信息
+                            // Read video caps
                             let (width, height, fps) = get_caps_info_from_sample(&sample);
                             media_clone.init_track(&rszlm::obj::Track::new(
                                 CodecId::H264,
@@ -129,7 +128,7 @@ fn run_test_video() {
                         let map = buffer.map_readable().unwrap();
                         let data = map.as_slice();
                         if data.len() < 4 {
-                            return; // 数据太小，忽略
+                            return; // Ignore undersized data
                         }
 
                          if copy_frame {
@@ -140,7 +139,7 @@ fn run_test_video() {
                                 .open("output.h264")
                                 .unwrap();
                             file.write_all(data).unwrap();
-    
+
                             let frame =
                                 rszlm::frame::Frame::new(CodecId::H264, dts_ms, pts_ms, data);
                             if !media_clone.input_frame(&frame) {
@@ -162,7 +161,7 @@ fn run_test_video() {
                                 .open("output.h264")
                                 .unwrap();
                             file.write_all(&shared_data).unwrap();
-    
+
                             let frame =
                                 rszlm::frame::Frame::new_zero_copy(CodecId::H264, dts_ms, pts_ms, shared_data);
                             if !media_clone.input_frame(&frame) {
@@ -176,7 +175,7 @@ fn run_test_video() {
                                 );
                             }
                         };
-                       
+
                     })
                     .map_err(|_| gstreamer::FlowError::Eos)?;
                 Ok(gstreamer::FlowSuccess::Ok)
@@ -189,7 +188,7 @@ fn run_test_video() {
         .add_many(&[&src, &enc, &parse, &capsfilter, &appsinkel])
         .expect("Failed to add elements to pipeline");
 
-    // 连接
+    // Link pipeline elements
     gstreamer::Element::link_many(&[&src, &enc, &parse, &capsfilter, &appsinkel])
         .expect("Failed to link src, enc, pay");
     pipeline
@@ -202,7 +201,7 @@ fn run_test_video() {
         .spawn(move || {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(5));
-                // decode_valve.set_property("drop", &true); // 阻断 decodebin 分支
+                // decode_valve.set_property("drop", &true); // Block decodebin branch
                 // decode_valve.sync_state_with_parent().unwrap();
 
                 let (_, state, pending) =
@@ -249,7 +248,7 @@ fn validate_h264_stream(data: &[u8]) -> bool {
         return false;
     }
 
-    // 检查是否以start code开头 (0x00 0x00 0x00 0x01 或 0x00 0x00 0x01)
+    // Check for Annex-B start code (0x00 0x00 0x00 0x01 or 0x00 0x00 0x01)
     (data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x00 && data[3] == 0x01)
         || (data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x01)
 }

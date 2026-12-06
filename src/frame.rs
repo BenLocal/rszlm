@@ -11,7 +11,7 @@ impl Frame {
         self.0
     }
 
-    // cb是None时, 内部会做数据拷贝
+    // When `cb` is None, ZLMediaKit copies the input data internally.
     pub fn new<T: AsRef<[u8]>>(codec_id: CodecId, dts: u64, pts: u64, buf: T) -> Self {
         Self(unsafe {
             mk_frame_create(
@@ -61,15 +61,15 @@ impl Frame {
 }
 
 impl Frame {
-    /// 从 C 回调入参构造（加引用，Drop 时减引用）。
+    /// Constructs a `Frame` from a raw C callback argument (increments refcount; decrements on Drop).
     ///
     /// # Safety
-    /// `ptr` 必须是有效的 mk_frame（通常为 C 回调入参），且在本调用期间保持存活。
+    /// `ptr` must be a valid `mk_frame` (typically a C callback parameter) that stays alive for this call.
     pub(crate) unsafe fn from_raw_ref(ptr: mk_frame) -> Self {
         Self(mk_frame_ref(ptr))
     }
 
-    /// 编码类型 id（与 [`CodecId`] 的 Into\<i32\> 值一致：0 H264/1 H265/2 AAC/…）。
+    /// Codec ID matching [`CodecId`]'s `Into<i32>` value (0 H264 / 1 H265 / 2 AAC / ...).
     pub fn codec_id(&self) -> i32 {
         unsafe { mk_frame_codec_id(self.0) }
     }
@@ -82,7 +82,7 @@ impl Frame {
         unsafe { mk_frame_is_video(self.0) != 0 }
     }
 
-    /// 帧数据（含协议头，如 H264 的 00 00 00 01 前缀）。
+    /// Frame bytes including the protocol prefix (e.g. `00 00 00 01` for H264).
     pub fn data(&self) -> &[u8] {
         unsafe {
             let p = mk_frame_get_data(self.0);
@@ -95,7 +95,7 @@ impl Frame {
         }
     }
 
-    /// 协议头长度（如 H264 前缀 00 00 00 01 为 4）；`data()[prefix..]` 即裸负载。
+    /// Length of the protocol prefix (e.g. `4` for H264 `00 00 00 01`); `data()[prefix..]` is the raw payload.
     pub fn data_prefix_size(&self) -> usize {
         unsafe { mk_frame_get_data_prefix_size(self.0) }
     }
@@ -108,7 +108,7 @@ impl Frame {
         unsafe { mk_frame_get_pts(self.0) }
     }
 
-    /// 原始 flags 位（MK_FRAME_FLAG_*）。
+    /// Raw `MK_FRAME_FLAG_*` bitmask.
     pub fn flags(&self) -> u32 {
         unsafe { mk_frame_get_flags(self.0) }
     }
@@ -145,15 +145,15 @@ impl Drop for Frame {
 unsafe impl Send for Frame {}
 unsafe impl Sync for Frame {}
 
-/// 帧合并模式（对应 ZLM `FrameMerger` 枚举）。
+/// Frame merging mode (maps to ZLMediaKit's `FrameMerger` enum).
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameMergerType {
-    /// 不合并。
+    /// No merging.
     None = 0,
-    /// 合并为 H264 前缀（00 00 00 01）分隔的一段数据。
+    /// Merge into a single buffer separated by H264 start codes (`00 00 00 01`).
     H264Prefix = 1,
-    /// 合并为 mp4 nal size 分隔的一段数据。
+    /// Merge into a single buffer separated by MP4 NAL length prefixes.
     Mp4NalSize = 2,
 }
 
@@ -168,18 +168,18 @@ extern "C" fn on_frame_merger_out(
 ) {
     crate::ffi_guard(|| unsafe {
         let cb: &mut OnFrameMergerCallbackFn = std::mem::transmute(user_data);
-        // C 侧传的是栈上 shared_ptr 的地址，只在回调内有效：加引用后交给闭包
+        // C passes the address of a stack-allocated shared_ptr only valid during the callback; retain a ref.
         cb(dts, pts, Buffer::from_raw_ref(buffer), have_key_frame != 0);
     });
 }
 
-/// 帧合并器：把时间戳相同的多个 slice/nal 合并为一帧输出。
+/// Frame merger: combines multiple slices/NALs sharing the same timestamp into one frame.
 ///
-/// 回调 `(dts, pts, buffer, have_key_frame)` 在 [`input`](FrameMerger::input) /
-/// [`flush`](FrameMerger::flush) 的调用栈内同步触发。
+/// The callback `(dts, pts, buffer, have_key_frame)` fires synchronously inside
+/// [`input`](FrameMerger::input) or [`flush`](FrameMerger::flush).
 ///
-/// 注意：ZLM 会把 `input` 传入的回调保存下来供 `flush` 复用，因此闭包在构造时
-/// 装箱、由本对象 Drop 时回收（不能用栈借用闭包）。
+/// Note: ZLMediaKit retains the callback passed to `input` for subsequent `flush` calls,
+/// so the closure is boxed at construction time and reclaimed on `Drop`.
 pub struct FrameMerger {
     ctx: mk_frame_merger,
     user_data: *mut ::std::os::raw::c_void,
@@ -200,7 +200,7 @@ impl FrameMerger {
         }
     }
 
-    /// 输入一帧；凑齐一个合并单元时同步触发构造时传入的回调。
+    /// Feeds one frame; synchronously invokes the callback when a merged unit is ready.
     pub fn input(&self, frame: &Frame) {
         unsafe {
             mk_frame_merger_input(
@@ -212,12 +212,12 @@ impl FrameMerger {
         }
     }
 
-    /// 冲刷缓冲中未输出的帧（复用最近一次 input 的回调）。
+    /// Flushes any buffered frames using the callback supplied to `input`.
     pub fn flush(&self) {
         unsafe { mk_frame_merger_flush(self.ctx) }
     }
 
-    /// 清空缓冲（不触发输出）。
+    /// Clears buffered frames without emitting output.
     pub fn clear(&self) {
         unsafe { mk_frame_merger_clear(self.ctx) }
     }
@@ -235,11 +235,14 @@ impl Drop for FrameMerger {
     }
 }
 
-// ZLM 内部对象可跨线程移动；但 input/flush 复用同一存储回调，不支持并发调用，
-// 故只 Send 不 Sync。
+// The inner C object can be moved across threads, but `input`/`flush` share a single
+// stored callback without synchronization, so implement `Send` without `Sync`.
 unsafe impl Send for FrameMerger {}
 
 pub type OnH264SplitterFrameFn = Box<dyn FnMut(&[u8]) + Send + Sync + 'static>;
+
+crate::free_boxed_cb!(free_h264_splitter_cb, OnH264SplitterFrameFn);
+
 unsafe extern "C" fn on_mk_h264_splitter_frame(
     user_data: *mut ::std::os::raw::c_void,
     _splitter: mk_h264_splitter,
@@ -253,17 +256,19 @@ unsafe extern "C" fn on_mk_h264_splitter_frame(
     });
 }
 
-pub struct H264Splitter(mk_h264_splitter, *mut ::std::os::raw::c_void);
+pub struct H264Splitter(mk_h264_splitter);
 
 impl H264Splitter {
     pub fn new(on_frame: OnH264SplitterFrameFn, h265: bool) -> Self {
         let user_data: *mut ::std::os::raw::c_void = box_to_mut_void_ptr!(on_frame);
-        Self(
-            unsafe {
-                mk_h264_splitter_create(Some(on_mk_h264_splitter_frame), user_data, h265 as i32)
-            },
-            user_data,
-        )
+        Self(unsafe {
+            mk_h264_splitter_create2(
+                Some(on_mk_h264_splitter_frame),
+                user_data,
+                Some(free_h264_splitter_cb),
+                h265 as i32,
+            )
+        })
     }
 
     pub fn input(&self, data: &[u8]) {
@@ -277,10 +282,6 @@ impl Drop for H264Splitter {
     fn drop(&mut self) {
         unsafe {
             mk_h264_splitter_release(self.0);
-            if !self.1.is_null() {
-                // reclaim the boxed callback leaked into `user_data`
-                let _ = Box::from_raw(self.1 as *mut OnH264SplitterFrameFn);
-            }
         }
     }
 }

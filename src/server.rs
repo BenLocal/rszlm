@@ -32,7 +32,7 @@ pub fn srt_server_start(port: u16) {
     }
 }
 
-/// 启动调试 shell 服务器（telnet 交互）。返回 0 失败，非 0 为端口号。
+/// Starts the debug telnet shell server. Returns `0` on failure, or the bound port.
 pub fn shell_server_start(port: u16) -> u16 {
     unsafe { mk_shell_server_start(port) }
 }
@@ -43,25 +43,25 @@ pub fn stop_all_server() {
     }
 }
 
-/// RTP 服务器 TCP 模式（UDP 收流始终开启；本枚举只控制 TCP 行为）。
+/// TCP behavior for an RTP server (UDP receiving is always enabled).
 ///
-/// 对应 mk_rtp_server.h `tcp_mode`：0 不监听端口 / 1 监听端口 / 2 主动连接到服务端。
+/// Maps to `tcp_mode` in `mk_rtp_server.h`: 0 disabled / 1 passive listen / 2 active connect.
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RtpServerTcpMode {
-    /// 纯 UDP，不开 TCP。
+    /// UDP only; TCP disabled.
     #[default]
     Disabled = 0,
-    /// TCP 被动：监听端口等对端连入（GB28181 常用）。
+    /// TCP passive: listen for incoming peer connections (common in GB28181).
     Passive = 1,
-    /// TCP 主动：随后用 [`RtpServer::connect`] 主动连到对端。
+    /// TCP active: call [`RtpServer::connect`] to connect out to the peer.
     Active = 2,
 }
 
-/// [`RtpServer`] 的完整构造器，统一走 `mk_rtp_server_create3`。
+/// Full builder for [`RtpServer`], backed by `mk_rtp_server_create3`.
 ///
-/// `RtpServer::new` 只覆盖 port/tcp_mode/stream_id；需要定制 vhost/app 或开启
-/// GB28181 单端口多路复用（multiplex）时用本 Builder。
+/// `RtpServer::new` only configures `port`, `tcp_mode`, and `stream_id`; use this builder
+/// to customize `vhost`/`app` or enable GB28181 single-port multiplexing (`multiplex`).
 pub struct RtpServerBuilder {
     port: u16,
     tcp_mode: RtpServerTcpMode,
@@ -72,7 +72,8 @@ pub struct RtpServerBuilder {
 }
 
 impl RtpServerBuilder {
-    /// 默认值：port=0（随机）、tcp_mode=Disabled、vhost=DEFAULT_VHOST、app="rtp"、multiplex=false。
+    /// Defaults: `port = 0` (random), `tcp_mode = Disabled`, `vhost = DEFAULT_VHOST`,
+    /// `app = "rtp"`, `multiplex = false`.
     pub fn new(stream_id: &str) -> Self {
         Self {
             port: 0,
@@ -104,7 +105,7 @@ impl RtpServerBuilder {
         self
     }
 
-    /// GB28181 单端口多路复用（按 SSRC 区分多路流）。
+    /// Enables GB28181 single-port multiplexing (demultiplexes multiple streams by SSRC).
     pub fn multiplex(mut self, multiplex: bool) -> Self {
         self.multiplex = multiplex;
         self
@@ -139,7 +140,7 @@ impl RtpServer {
         unsafe { mk_rtp_server_port(self.0) }
     }
 
-    /// 更新本服务器的 SSRC 过滤值（多路复用/按 SSRC 认流时用）。
+    /// Updates the SSRC filter for this server (used with multiplexing or SSRC matching).
     pub fn update_ssrc(&self, ssrc: u32) {
         unsafe { mk_rtp_server_update_ssrc(self.0, ssrc) }
     }
@@ -217,11 +218,11 @@ impl Drop for RtpServer {
     }
 }
 
-/// RTP 收流信息（[`rtp_get_info`] 的结果）。
+/// RTP ingest session info returned by [`rtp_get_info`].
 #[derive(Debug, Clone)]
 pub struct RtpInfo {
     pub exist: bool,
-    /// 注意：当前 ZLM 实现（api/source/mk_rtp_server.cpp）此参数实际传的是 local_ip（上游 quirk，如实透传）。
+    /// Note: upstream `api/source/mk_rtp_server.cpp` currently passes `local_ip` here (forwarded verbatim).
     pub peer_ip: String,
     pub peer_port: u16,
     pub local_ip: String,
@@ -229,8 +230,8 @@ pub struct RtpInfo {
     pub identifier: String,
 }
 
-// mk_rtp_get_info 的 C 回调没有 user_data，无法携带闭包；ZLM 实现是调用栈内同步
-// 回调（已核对 api/source/mk_rtp_server.cpp），故用线程本地槽接收结果。
+// `mk_rtp_get_info` takes no `user_data` pointer, so it cannot carry a closure;
+// ZLMediaKit invokes it synchronously on the calling stack, so a thread-local slot captures the result.
 thread_local! {
     static RTP_INFO_SLOT: std::cell::RefCell<Option<RtpInfo>> =
         const { std::cell::RefCell::new(None) };
@@ -259,10 +260,10 @@ extern "C" fn on_rtp_get_info(
     });
 }
 
-/// 查询 RTP 收流信息（`DEFAULT_VHOST` 下按 app/stream 查，ZLM 侧写死）。
+/// Queries RTP ingest info by `app` and `stream` under `DEFAULT_VHOST` (hardcoded in ZLMediaKit).
 ///
-/// 流不存在时返回 `Some(RtpInfo { exist: false, .. })`（指针字段为空串）；
-/// 仅当 ZLM 未同步触发回调（当前实现不会发生）才返回 `None`。
+/// When the stream does not exist, returns `Some(RtpInfo { exist: false, .. })` with empty string fields;
+/// returns `None` only if ZLMediaKit did not invoke the callback synchronously.
 pub fn rtp_get_info(app: &str, stream: &str) -> Option<RtpInfo> {
     let app = const_str_to_ptr!(app);
     let stream = const_str_to_ptr!(stream);
@@ -271,14 +272,14 @@ pub fn rtp_get_info(app: &str, stream: &str) -> Option<RtpInfo> {
     RTP_INFO_SLOT.with(|slot| slot.borrow_mut().take())
 }
 
-/// 暂停 RTP 收流超时检查（如回放暂停时避免被误判超时踢流）。
+/// Pauses RTP ingest timeout checks (e.g. during paused playback to avoid spurious timeouts).
 pub fn rtp_pause_check(app: &str, stream: &str) {
     let app = const_str_to_ptr!(app);
     let stream = const_str_to_ptr!(stream);
     unsafe { mk_rtp_pause_check(app.as_ptr(), stream.as_ptr()) }
 }
 
-/// 恢复 RTP 收流超时检查（与 [`rtp_pause_check`] 配对）。
+/// Resumes RTP ingest timeout checks (paired with [`rtp_pause_check`]).
 pub fn rtp_resume_check(app: &str, stream: &str) {
     let app = const_str_to_ptr!(app);
     let stream = const_str_to_ptr!(stream);

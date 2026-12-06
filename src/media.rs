@@ -8,9 +8,9 @@ use crate::{
     DEFAULT_VHOST,
 };
 
-/// startSendRtp 的连接类型。
+/// Connection mode for `start_send_rtp`.
 ///
-/// 对应 mk_media.h `con_type`：0 tcp主动 / 1 udp主动 / 2 tcp被动 / 3 udp被动。
+/// Maps to `con_type` in `mk_media.h`: 0 TCP active / 1 UDP active / 2 TCP passive / 3 UDP passive.
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtpSendConType {
@@ -78,18 +78,9 @@ impl Media {
         .into()
     }
 
-    /// Creates a new media source.
-    ///
-    /// # Arguments
-    ///
-    /// * `vhost` - default vhost `__defaultVhost__`
-    /// * `app` - Application name (e.g. `"live"`).
-    /// * `stream` - Stream ID.
-    /// * `duration` - Duration in seconds; if live, set to 0.0.
-    /// * `hls_enabled` - Whether to enable HLS output.
-    /// * `mp4_enabled` - Whether to enable MP4 recording.
-    /// 以 ini（ProtocolOption 细粒度协议配置：enable_rtsp/enable_rtmp/enable_hls/
-    /// enable_mp4/mp4_save_path 等）创建媒体源；比 [`Media::new`] 的两个开关更全。
+    /// Creates a new media source using an `EnvIni` (`ProtocolOption` fields such as
+    /// `enable_rtsp`/`enable_rtmp`/`enable_hls`/`enable_mp4`/`mp4_save_path`, etc.),
+    /// offering finer-grained control than the two boolean flags on [`Media::new`].
     pub fn new_with_ini(vhost: &str, app: &str, stream: &str, duration: f32, ini: &EnvIni) -> Self {
         let vhost = const_str_to_ptr!(vhost);
         let app = const_str_to_ptr!(app);
@@ -181,9 +172,9 @@ impl Media {
         unsafe { mk_media_init_complete(self.0) }
     }
 
-    /// 开始把本路流以 ps-rtp 发往 `dst_url:dst_port`（GB28181 级联/向上级平台发流）。
+    /// Starts sending this stream as PS-RTP to `dst_url:dst_port` (e.g. GB28181 cascade forwarding).
     ///
-    /// `ssrc` 为十进制字符串；`options` 传 None 用 ZLM 默认参数。线程安全。
+    /// `ssrc` is a decimal string; pass `None` for `options` to use ZLMediaKit defaults. Thread-safe.
     pub fn start_send_rtp<T>(
         &self,
         dst_url: &str,
@@ -236,7 +227,7 @@ impl Media {
         }
     }
 
-    /// 停止 ps-rtp 发送；`ssrc` 为 None（或空串）时停止本路媒体的全部 rtp 发送。线程安全。
+    /// Stops PS-RTP sending; passing `None` (or an empty string) stops all RTP senders for this media. Thread-safe.
     pub fn stop_send_rtp(&self, ssrc: Option<&str>) {
         match ssrc {
             Some(s) => {
@@ -247,6 +238,11 @@ impl Media {
         }
     }
 
+    /// Returns the event thread that owns this media source.
+    pub fn owner_thread(&self) -> crate::thread::EventThread<'_> {
+        unsafe { crate::thread::EventThread::from_raw(mk_media_get_owner_thread(self.0)) }
+    }
+
     /// Feeds one encoded frame (video or audio) into the media source.
     ///
     /// Returns `true` if the frame was accepted.
@@ -254,7 +250,7 @@ impl Media {
         unsafe { mk_media_input_frame(self.0, frame.as_c_ptr()) == 1 }
     }
 
-    /// 输入单帧 H264（可含 00 00 00 01 前缀），时间戳毫秒。
+    /// Feeds a single H264 frame (optionally with `00 00 00 01` prefix); timestamps are in milliseconds.
     pub fn input_h264(&self, data: &[u8], dts: u64, pts: u64) -> bool {
         unsafe {
             mk_media_input_h264(
@@ -267,7 +263,7 @@ impl Media {
         }
     }
 
-    /// 输入单帧 H265（可含 00 00 00 01 前缀），时间戳毫秒。
+    /// Feeds a single H265 frame (optionally with `00 00 00 01` prefix); timestamps are in milliseconds.
     pub fn input_h265(&self, data: &[u8], dts: u64, pts: u64) -> bool {
         unsafe {
             mk_media_input_h265(
@@ -280,7 +276,7 @@ impl Media {
         }
     }
 
-    /// 输入单帧 AAC：`data` 不含 adts 头；`adts` 为 7 字节 adts 头，可为 None。
+    /// Feeds a single AAC frame: `data` omits the ADTS header, and `adts` is an optional 7-byte ADTS header.
     pub fn input_aac(&self, data: &[u8], dts: u64, adts: Option<&[u8; 7]>) -> bool {
         unsafe {
             mk_media_input_aac(
@@ -295,7 +291,7 @@ impl Media {
         }
     }
 
-    /// 输入单帧 PCM 音频（需 init_audio 后使用），时间戳毫秒。
+    /// Feeds a single PCM audio frame (requires prior `init_audio`); timestamp is in milliseconds.
     pub fn input_pcm(&self, data: &[u8], pts: u64) -> bool {
         unsafe {
             mk_media_input_pcm(
@@ -307,7 +303,7 @@ impl Media {
         }
     }
 
-    /// 输入单帧 OPUS/G711 等音频帧，时间戳毫秒。
+    /// Feeds a single OPUS/G711/etc. audio frame; timestamp is in milliseconds.
     pub fn input_audio(&self, data: &[u8], dts: u64) -> bool {
         unsafe {
             mk_media_input_audio(
@@ -319,12 +315,12 @@ impl Media {
         }
     }
 
-    /// 输入 yuv420p 视频帧；`planes`/`linesize` 为 Y/U/V 三平面，`cts` 为采集时间戳毫秒。
+    /// Feeds a YUV420p video frame; `planes`/`linesize` are the Y/U/V planes and `cts` is the capture timestamp in ms.
     ///
     /// # Safety
-    /// C 侧按 `linesize` 与 init_video 配置的高度读取各平面（Y 平面
-    /// `linesize[0] × height`、U/V 平面 `linesize[1|2] × height/2` 字节），
-    /// 调用方必须保证每个平面切片至少有这么多数据，否则越界读。
+    /// C reads each plane according to `linesize` and the height configured in `init_video`
+    /// (`linesize[0] * height` bytes for Y, `linesize[1|2] * height / 2` bytes for U/V);
+    /// callers must ensure each plane slice is at least that large to avoid out-of-bounds reads.
     pub unsafe fn input_yuv(&self, planes: [&[u8]; 3], linesize: [i32; 3], cts: u64) {
         let mut ptrs: [*const ::std::os::raw::c_char; 3] = [
             planes[0].as_ptr() as *const ::std::os::raw::c_char,
@@ -335,13 +331,13 @@ impl Media {
         unsafe { mk_media_input_yuv(self.0, ptrs.as_mut_ptr(), linesize.as_mut_ptr(), cts) }
     }
 
-    /// 观看总人数（含所有 schema）。
+    /// Total viewer count across all schemas.
     pub fn total_reader_count(&self) -> i32 {
         unsafe { mk_media_total_reader_count(self.0) }
     }
 
-    /// MediaSource.close() 请求关闭本流时触发；收到后应释放本对象及相关资源，
-    /// 否则关闭操作无效。
+    /// Fires when `MediaSource.close()` requests closing this stream; the callback should
+    /// release this `Media` and associated resources, otherwise the close has no effect.
     pub fn on_close<T>(&self, cb: T)
     where
         T: FnMut() + Send + Sync + 'static,
@@ -357,7 +353,7 @@ impl Media {
         }
     }
 
-    /// 播放器 seek 请求（毫秒）；返回 true 表示接受并处理该请求，false 忽略。
+    /// Player seek request (in milliseconds); return `true` to accept and handle, `false` to ignore.
     pub fn on_seek<T>(&self, cb: T)
     where
         T: FnMut(u32) -> bool + Send + Sync + 'static,
@@ -373,7 +369,7 @@ impl Media {
         }
     }
 
-    /// 播放器暂停/恢复请求（true=暂停）；返回 true 表示接受该请求。
+    /// Player pause/resume request (`true` = pause); return `true` to accept.
     pub fn on_pause<T>(&self, cb: T)
     where
         T: FnMut(bool) -> bool + Send + Sync + 'static,
@@ -389,7 +385,7 @@ impl Media {
         }
     }
 
-    /// 播放器倍速请求（0.5/1.0/2.0…）；返回 true 表示接受该请求。
+    /// Player playback speed request (e.g. 0.5, 1.0, 2.0); return `true` to accept.
     pub fn on_speed<T>(&self, cb: T)
     where
         T: FnMut(f32) -> bool + Send + Sync + 'static,
@@ -405,8 +401,8 @@ impl Media {
         }
     }
 
-    /// 本媒体的某 schema 源注册/注销时触发；`regist` true=注册。
-    /// `MediaSource` 引用仅在回调栈内有效。
+    /// Fires when a schema source for this media registers or unregisters (`regist`: `true` = registered).
+    /// The `MediaSource` reference is only valid for the duration of the callback.
     pub fn on_regist<T>(&self, cb: T)
     where
         T: FnMut(&crate::obj::MediaSource, bool) + Send + Sync + 'static,
@@ -438,9 +434,10 @@ impl From<mk_media> for Media {
 unsafe impl Send for Media {}
 unsafe impl Sync for Media {}
 
-/// startSendRtp 结果回调：`(local_port, err, msg)`，err == 0 为成功。
-/// ZLM 首次回调后内部会持续重试，回调只报告首次结果。
-pub(crate) type OnSendRtpResultCallbackFn = Box<dyn FnMut(u16, i32, String) + Send + Sync + 'static>;
+/// `startSendRtp` result callback: `(local_port, err, msg)` where `err == 0` indicates success.
+/// ZLMediaKit keeps retrying after the first callback, so only the initial result is reported.
+pub(crate) type OnSendRtpResultCallbackFn =
+    Box<dyn FnMut(u16, i32, String) + Send + Sync + 'static>;
 
 crate::free_boxed_cb!(pub(crate) free_send_rtp_result_cb, OnSendRtpResultCallbackFn);
 
