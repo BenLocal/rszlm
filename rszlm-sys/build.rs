@@ -268,23 +268,35 @@ fn link_dynamic(zlm_link_path: &PathBuf) {
             .map(|p| p.join("bin"))
             .filter(|bin_dir| bin_dir.join(so_name).exists())
     };
-    if let (Some(src_dir), Some(profile_dir)) = (runtime_dir, out_dir().ancestors().nth(3)) {
-        // OUT_DIR = <target>/[<triple>/]<profile>/build/<pkg>-<hash>/out
-        let dst_dir = profile_dir.join("deps");
-        if std::fs::create_dir_all(&dst_dir).is_ok() {
-            let _ = std::fs::copy(src_dir.join(so_name), dst_dir.join(so_name));
-            if target_os == "windows" {
-                if let Ok(entries) = std::fs::read_dir(&src_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_file()
-                            && path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-                        {
-                            if let Some(name) = path.file_name() {
-                                let _ = std::fs::copy(&path, dst_dir.join(name));
+    let out = out_dir();
+    let profile_dir = out
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|p| p.parent());
+    if let Some(src_dir) = runtime_dir {
+        if src_dir != *zlm_link_path {
+            println!(
+                "cargo:rustc-link-search=native={}",
+                src_dir.to_string_lossy()
+            );
+        }
+        if let Some(profile_dir) = profile_dir {
+            let dst_dir = profile_dir.join("deps");
+            if std::fs::create_dir_all(&dst_dir).is_ok() {
+                let _ = std::fs::copy(src_dir.join(so_name), dst_dir.join(so_name));
+                if target_os == "windows" {
+                    if let Ok(entries) = std::fs::read_dir(&src_dir) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            if path.is_file()
+                                && path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                            {
+                                if let Some(name) = path.file_name() {
+                                    let _ = std::fs::copy(&path, dst_dir.join(name));
+                                }
                             }
                         }
                     }

@@ -130,6 +130,17 @@ pub(crate) mod test_helpers {
 
     extern "C" fn cleanup_zlm_servers() {
         crate::server::stop_all_server();
+        // Drain async socket-close callbacks posted to the pollers before `~EventPollerPool`
+        // runs during static destruction so no poller thread stays detached in `_pending_delete`.
+        for _ in 0..2 {
+            for _ in 0..4 {
+                crate::thread::EventThread::from_pool().sync_do(|| {});
+            }
+            for _ in 0..4 {
+                crate::thread::EventThread::from_work_pool().sync_do(|| {});
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     extern "C" {

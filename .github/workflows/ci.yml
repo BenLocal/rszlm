@@ -13,7 +13,7 @@ env:
   ZLM_RELEASE_URL: https://github.com/BenLocal/ZLMediaKit-Build/releases/latest/download
 
 jobs:
-  # Linux x86_64 with full master prebuilt (WebRTC + FFmpeg 4 + GStreamer examples).
+  # Linux x86_64 with full master prebuilt (WebRTC + FFmpeg 4).
   # The master Linux prebuilt targets Bullseye FFmpeg 4 sonames (libavcodec.so.58 etc.),
   # which match ubuntu-22.04 native apt packages.
   test-linux-amd64:
@@ -27,17 +27,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y llvm-dev libclang-dev clang \
-            libavcodec58 libavutil56 libswscale5 libswresample3 libavfilter7 \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+            libavcodec58 libavutil56 libswscale5 libswresample3 libavfilter7
       - name: Test (default features)
         run: cargo test -p rszlm --lib --verbose
       - name: Test (webrtc, transcode)
         run: cargo test -p rszlm --lib --features webrtc,transcode --verbose
-      - name: Build workspace (incl. examples)
-        run: cargo build --workspace --verbose
 
   # Linux x86_64 and arm64 using the noffmpeg prebuilt archive (no libav* runtime deps),
-  # covering ubuntu-latest (24.04 x86_64) and ubuntu-24.04-arm (24.04 arm64).
+  # covering ubuntu-latest (24.04 x86_64, incl. workspace + GStreamer examples) and
+  # ubuntu-24.04-arm (24.04 arm64).
   test-linux-noffmpeg:
     name: test / ${{ matrix.os }} (${{ matrix.arch }}, noffmpeg)
     runs-on: ${{ matrix.os }}
@@ -57,10 +55,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y llvm-dev libclang-dev clang
+      - name: Install GStreamer deps (ubuntu-latest)
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get install -y libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - name: Test (default features)
         run: cargo test -p rszlm --lib --verbose
       - name: Test (webrtc)
         run: cargo test -p rszlm --lib --features webrtc --verbose
+      - name: Build workspace (incl. examples)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo build --workspace --verbose
 
   # macOS arm64 with prebuilt libmk_api.dylib + Homebrew FFmpeg and libsrtp runtime deps.
   test-macos:
