@@ -165,8 +165,8 @@ impl HttpRequester {
     ///
     /// The returned parser is valid while this `HttpRequester` remains alive and is
     /// not cleared or restarted.
-    pub fn response(&self) -> Parser {
-        unsafe { Parser::from(mk_http_requester_get_response(self.0)) }
+    pub fn response(&self) -> Parser<'_> {
+        unsafe { Parser::from_raw(mk_http_requester_get_response(self.0)) }
     }
 
     /// Registers the completion callback `(code, err_msg)`, where `code == 0` means

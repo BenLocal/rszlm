@@ -37,6 +37,18 @@ fn env_ini_crud_load_and_dump() {
     assert_eq!(loaded.get_option("extra.flag"), "1");
 
     let _ = std::fs::remove_file(&tmp_path);
+
+    // Interior NUL bytes must not panic, and dropping a swapped-in EnvIni must leave
+    // the non-owning global singleton intact.
+    ini.set_option("nul.key\0extra", "val\0ignored");
+    assert_eq!(ini.get_option("nul.key"), "val");
+    {
+        let mut global = EnvIni::global().lock().unwrap();
+        let saved = std::mem::replace(&mut *global, EnvIni::new());
+        let restored = std::mem::replace(&mut *global, saved);
+        drop(restored);
+    }
+    assert!(!EnvIni::global().lock().unwrap().dump().is_empty());
 }
 
 #[test]

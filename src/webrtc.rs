@@ -22,7 +22,8 @@ pub fn ice_server_start(port: u16) -> u16 {
 
 /// get answer sdp
 /// - return (answer, err)
-pub type WebrtcAnswerSdpCallbackFn = Box<dyn Fn(Option<String>, Option<String>) + 'static>;
+pub type WebrtcAnswerSdpCallbackFn =
+    Box<dyn Fn(Option<String>, Option<String>) + Send + Sync + 'static>;
 
 pub fn get_answer_sdp(cb: WebrtcAnswerSdpCallbackFn, typ: &str, offer: &str, url: &str) {
     let typ = const_str_to_ptr!(typ);
@@ -47,7 +48,8 @@ extern "C" fn on_webrtc_get_answer_sdp(
     err: *const ::std::os::raw::c_char,
 ) {
     crate::ffi_guard(|| {
-        let cb: &WebrtcAnswerSdpCallbackFn = unsafe { std::mem::transmute(user_data) };
+        let cb: &WebrtcAnswerSdpCallbackFn =
+            unsafe { &*(user_data as *const WebrtcAnswerSdpCallbackFn) };
         let answer = if answer.is_null() {
             None
         } else {
@@ -76,7 +78,8 @@ extern "C" fn on_room_keeper_result(
     err: *const ::std::os::raw::c_char,
 ) {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnRoomKeeperResultCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnRoomKeeperResultCallbackFn =
+            &mut *(user_data as *mut OnRoomKeeperResultCallbackFn);
         let room_key = if room_key.is_null() {
             None
         } else {

@@ -252,11 +252,17 @@ impl Media {
 
     /// Feeds a single H264 frame (optionally with `00 00 00 01` prefix); timestamps are in milliseconds.
     pub fn input_h264(&self, data: &[u8], dts: u64, pts: u64) -> bool {
+        if data.is_empty() {
+            return false;
+        }
+        let Ok(len) = i32::try_from(data.len()) else {
+            return false;
+        };
         unsafe {
             mk_media_input_h264(
                 self.0,
                 data.as_ptr() as *const ::std::os::raw::c_void,
-                data.len() as i32,
+                len,
                 dts,
                 pts,
             ) == 1
@@ -265,11 +271,17 @@ impl Media {
 
     /// Feeds a single H265 frame (optionally with `00 00 00 01` prefix); timestamps are in milliseconds.
     pub fn input_h265(&self, data: &[u8], dts: u64, pts: u64) -> bool {
+        if data.is_empty() {
+            return false;
+        }
+        let Ok(len) = i32::try_from(data.len()) else {
+            return false;
+        };
         unsafe {
             mk_media_input_h265(
                 self.0,
                 data.as_ptr() as *const ::std::os::raw::c_void,
-                data.len() as i32,
+                len,
                 dts,
                 pts,
             ) == 1
@@ -278,11 +290,17 @@ impl Media {
 
     /// Feeds a single AAC frame: `data` omits the ADTS header, and `adts` is an optional 7-byte ADTS header.
     pub fn input_aac(&self, data: &[u8], dts: u64, adts: Option<&[u8; 7]>) -> bool {
+        if data.is_empty() {
+            return false;
+        }
+        let Ok(len) = i32::try_from(data.len()) else {
+            return false;
+        };
         unsafe {
             mk_media_input_aac(
                 self.0,
                 data.as_ptr() as *const ::std::os::raw::c_void,
-                data.len() as i32,
+                len,
                 dts,
                 adts.map_or(std::ptr::null_mut(), |a| {
                     a.as_ptr() as *mut ::std::os::raw::c_void
@@ -293,11 +311,17 @@ impl Media {
 
     /// Feeds a single PCM audio frame (requires prior `init_audio`); timestamp is in milliseconds.
     pub fn input_pcm(&self, data: &[u8], pts: u64) -> bool {
+        if data.is_empty() {
+            return false;
+        }
+        let Ok(len) = i32::try_from(data.len()) else {
+            return false;
+        };
         unsafe {
             mk_media_input_pcm(
                 self.0,
                 data.as_ptr() as *mut ::std::os::raw::c_void,
-                data.len() as i32,
+                len,
                 pts,
             ) == 1
         }
@@ -305,11 +329,17 @@ impl Media {
 
     /// Feeds a single OPUS/G711/etc. audio frame; timestamp is in milliseconds.
     pub fn input_audio(&self, data: &[u8], dts: u64) -> bool {
+        if data.is_empty() {
+            return false;
+        }
+        let Ok(len) = i32::try_from(data.len()) else {
+            return false;
+        };
         unsafe {
             mk_media_input_audio(
                 self.0,
                 data.as_ptr() as *const ::std::os::raw::c_void,
-                data.len() as i32,
+                len,
                 dts,
             ) == 1
         }
@@ -405,7 +435,7 @@ impl Media {
     /// The `MediaSource` reference is only valid for the duration of the callback.
     pub fn on_regist<T>(&self, cb: T)
     where
-        T: FnMut(&crate::obj::MediaSource, bool) + Send + Sync + 'static,
+        T: FnMut(&crate::obj::MediaSource<'_>, bool) + Send + Sync + 'static,
     {
         let cb: OnMediaRegistCallbackFn = Box::new(cb);
         unsafe {
@@ -503,7 +533,7 @@ extern "C" fn on_media_speed(
 }
 
 type OnMediaRegistCallbackFn =
-    Box<dyn FnMut(&crate::obj::MediaSource, bool) + Send + Sync + 'static>;
+    Box<dyn FnMut(&crate::obj::MediaSource<'_>, bool) + Send + Sync + 'static>;
 crate::free_boxed_cb!(free_media_regist_cb, OnMediaRegistCallbackFn);
 
 extern "C" fn on_media_regist(
@@ -512,8 +542,8 @@ extern "C" fn on_media_regist(
     regist: ::std::os::raw::c_int,
 ) {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnMediaRegistCallbackFn = std::mem::transmute(user_data);
-        let source = crate::obj::MediaSource::from(sender);
+        let cb: &mut OnMediaRegistCallbackFn = &mut *(user_data as *mut OnMediaRegistCallbackFn);
+        let source = crate::obj::MediaSource::from_raw(sender);
         cb(&source, regist != 0);
     });
 }

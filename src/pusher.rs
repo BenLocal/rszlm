@@ -10,8 +10,8 @@ impl From<mk_pusher> for Pusher {
     }
 }
 
-impl From<MediaSource> for Pusher {
-    fn from(sender: MediaSource) -> Self {
+impl From<MediaSource<'_>> for Pusher {
+    fn from(sender: MediaSource<'_>) -> Self {
         unsafe { Pusher(mk_pusher_create_src(sender.inner())) }
     }
 }

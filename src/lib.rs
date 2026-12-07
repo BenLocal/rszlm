@@ -52,15 +52,28 @@ macro_rules! const_ptr_to_string {
 
 #[macro_export]
 macro_rules! const_str_to_ptr {
-    ($a:ident) => {
-        std::ffi::CString::new($a.as_bytes().to_vec()).unwrap()
-    };
-    ($a:expr) => {
-        std::ffi::CString::new($a.as_bytes().to_vec()).unwrap()
-    };
-    ($a:expr, $default:expr) => {
-        std::ffi::CString::new($a.unwrap_or($default).as_bytes().to_vec()).unwrap()
-    };
+    ($a:ident) => {{
+        let __bytes = $a.as_bytes();
+        std::ffi::CString::new(__bytes).unwrap_or_else(|e| {
+            std::ffi::CString::new(&__bytes[..e.nul_position()])
+                .expect("prefix before first NUL contains no NUL")
+        })
+    }};
+    ($a:expr) => {{
+        let __bytes = $a.as_bytes();
+        std::ffi::CString::new(__bytes).unwrap_or_else(|e| {
+            std::ffi::CString::new(&__bytes[..e.nul_position()])
+                .expect("prefix before first NUL contains no NUL")
+        })
+    }};
+    ($a:expr, $default:expr) => {{
+        let __s = $a.unwrap_or($default);
+        let __bytes = __s.as_bytes();
+        std::ffi::CString::new(__bytes).unwrap_or_else(|e| {
+            std::ffi::CString::new(&__bytes[..e.nul_position()])
+                .expect("prefix before first NUL contains no NUL")
+        })
+    }};
 }
 
 #[macro_export]

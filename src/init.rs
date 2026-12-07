@@ -117,18 +117,28 @@ impl Default for EnvInitBuilder {
     }
 }
 
-static EVN_INI: Lazy<Mutex<EnvIni>> = Lazy::new(|| Mutex::new(EnvIni(unsafe { mk_ini_default() })));
+static EVN_INI: Lazy<Mutex<EnvIni>> = Lazy::new(|| {
+    Mutex::new(EnvIni {
+        inner: unsafe { mk_ini_default() },
+        owned: false,
+    })
+});
 
-pub struct EnvIni(mk_ini);
+pub struct EnvIni {
+    inner: mk_ini,
+    owned: bool,
+}
 
 impl EnvIni {
     /// Creates a new ini configuration object.
     pub fn new() -> Self {
-        Self(unsafe { mk_ini_create() })
+        Self {
+            inner: unsafe { mk_ini_create() },
+            owned: true,
+        }
     }
 
     /// Returns the global default ini configuration (must not be released via `mk_ini_release`).
-    ///
     pub fn global() -> &'static Mutex<EnvIni> {
         &EVN_INI
     }
@@ -136,44 +146,44 @@ impl EnvIni {
     pub fn set_option(&self, key: &str, val: &str) {
         let val = const_str_to_ptr!(val);
         let key = const_str_to_ptr!(key);
-        unsafe { mk_ini_set_option(self.0, key.as_ptr(), val.as_ptr()) }
+        unsafe { mk_ini_set_option(self.inner, key.as_ptr(), val.as_ptr()) }
     }
 
     pub fn set_option_int(&self, key: &str, val: i32) {
         let key = const_str_to_ptr!(key);
-        unsafe { mk_ini_set_option_int(self.0, key.as_ptr(), val) }
+        unsafe { mk_ini_set_option_int(self.inner, key.as_ptr(), val) }
     }
 
     pub fn get_option(&self, key: &str) -> String {
         let key = const_str_to_ptr!(key);
-        unsafe { const_ptr_to_string!(mk_ini_get_option(self.0, key.as_ptr())) }
+        unsafe { const_ptr_to_string!(mk_ini_get_option(self.inner, key.as_ptr())) }
     }
 
     pub fn remove_option(&self, key: &str) -> bool {
         let key = const_str_to_ptr!(key);
-        unsafe { mk_ini_del_option(self.0, key.as_ptr()) != 0 }
+        unsafe { mk_ini_del_option(self.inner, key.as_ptr()) != 0 }
     }
 
     pub fn dump(&self) -> String {
-        unsafe { crate::c_str_to_string_and_free(mk_ini_dump_string(self.0)) }
+        unsafe { crate::c_str_to_string_and_free(mk_ini_dump_string(self.inner)) }
     }
 
     /// Loads ini-formatted text (merging into the current configuration).
     pub fn load_string(&self, ini_text: &str) {
         let ini_text = const_str_to_ptr!(ini_text);
-        unsafe { mk_ini_load_string(self.0, ini_text.as_ptr()) }
+        unsafe { mk_ini_load_string(self.inner, ini_text.as_ptr()) }
     }
 
     /// Loads an ini file (merging into the current configuration).
     pub fn load_file(&self, path: &str) {
         let path = const_str_to_ptr!(path);
-        unsafe { mk_ini_load_file(self.0, path.as_ptr()) }
+        unsafe { mk_ini_load_file(self.inner, path.as_ptr()) }
     }
 
     /// Writes the current configuration to a file.
     pub fn dump_file(&self, path: &str) {
         let path = const_str_to_ptr!(path);
-        unsafe { mk_ini_dump_file(self.0, path.as_ptr()) }
+        unsafe { mk_ini_dump_file(self.inner, path.as_ptr()) }
     }
 }
 
@@ -223,13 +233,15 @@ where
 
 impl Drop for EnvIni {
     fn drop(&mut self) {
-        unsafe { mk_ini_release(self.0) }
+        if self.owned && !self.inner.is_null() {
+            unsafe { mk_ini_release(self.inner) }
+        }
     }
 }
 
 impl AsRef<mk_ini> for EnvIni {
     fn as_ref(&self) -> &mk_ini {
-        &self.0
+        &self.inner
     }
 }
 

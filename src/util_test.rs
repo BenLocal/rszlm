@@ -49,6 +49,8 @@ fn hex_dump_empty_and_payload() {
 fn log_printf_handles_format_specifiers() {
     init_zlm();
 
-    // Passing literal `%s %d %n` must not be interpreted as printf format specifiers.
+    // Passing literal `%s %d %n` must not be interpreted as printf format specifiers,
+    // and interior NUL bytes must truncate cleanly instead of panicking.
     log_printf(2, file!(), "util_test", line!() as i32, "safe %s %d %n");
+    log_printf(2, file!(), "util_test", line!() as i32, "before\0after");
 }

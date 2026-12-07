@@ -231,29 +231,53 @@ impl FramePix {
     }
 
     /// Data pointer for `plane` (valid byte extent depends on pixel format, `line_size`, and height;
-    /// callers dereferencing must ensure `plane` is in bounds).
+    /// returns null if `plane >= AV_NUM_DATA_POINTERS` (8) or the underlying frame pointer is null).
     pub fn plane_data(&self, plane: usize) -> *mut u8 {
-        unsafe { *mk_get_av_frame_data(self.av_frame()).add(plane) }
+        const AV_NUM_DATA_POINTERS: usize = 8;
+        if plane >= AV_NUM_DATA_POINTERS {
+            return std::ptr::null_mut();
+        }
+        unsafe {
+            let ptr = mk_get_av_frame_data(self.av_frame());
+            if ptr.is_null() {
+                std::ptr::null_mut()
+            } else {
+                *ptr.add(plane)
+            }
+        }
     }
 
-    /// Line size (stride) in bytes for `plane`.
+    /// Line size (stride) in bytes for `plane`; returns `0` if `plane >= 8` or the underlying pointer is null.
     pub fn line_size(&self, plane: usize) -> i32 {
-        unsafe { *mk_get_av_frame_line_size(self.av_frame()).add(plane) }
+        const AV_NUM_DATA_POINTERS: usize = 8;
+        if plane >= AV_NUM_DATA_POINTERS {
+            return 0;
+        }
+        unsafe {
+            let ptr = mk_get_av_frame_line_size(self.av_frame());
+            if ptr.is_null() {
+                0
+            } else {
+                *ptr.add(plane)
+            }
+        }
     }
 
     /// Replaces the data pointer for `plane`.
     ///
     /// # Safety
-    /// `data` must outlive all uses of this frame, and `plane` must be in bounds.
+    /// `data` must outlive all uses of this frame, and `plane` must be in `0..8`.
     pub unsafe fn set_plane_data(&self, data: *mut u8, plane: i32) {
+        assert!((0..8).contains(&plane), "plane out of bounds: {plane}");
         mk_set_av_frame_data(self.av_frame(), data, plane)
     }
 
     /// Replaces the line size for `plane`.
     ///
     /// # Safety
-    /// `plane` must be in bounds and `line_size` must match the buffer layout.
+    /// `plane` must be in `0..8` and `line_size` must match the buffer layout.
     pub unsafe fn set_line_size(&self, line_size: i32, plane: i32) {
+        assert!((0..8).contains(&plane), "plane out of bounds: {plane}");
         mk_set_av_frame_line_size(self.av_frame(), line_size, plane)
     }
 }

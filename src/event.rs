@@ -19,14 +19,15 @@ pub static EVENTS: Lazy<RwLock<Event>> = Lazy::new(|| RwLock::new(Event::new()))
 #[derive(Default)]
 pub struct Event {
     inner: mk_events,
-    on_media_changed: Option<Arc<dyn Fn(MediaChangedMessage) + Sync + Send>>,
+    on_media_changed: Option<Arc<dyn for<'a> Fn(MediaChangedMessage<'a>) + Sync + Send>>,
     on_media_publish: Option<Arc<dyn Fn(MediaPublishMessage) + Sync + Send>>,
     on_media_not_found: Option<Arc<dyn Fn(MediaNotFoundMessage) -> bool + Sync + Send>>,
     on_media_play: Option<Arc<dyn Fn(MediaPlayMessage) -> anyhow::Result<()> + Sync + Send>>,
-    on_media_no_reader: Option<Arc<dyn Fn(MediaNoReaderMessage) + Sync + Send>>,
-    on_http_request: Option<Arc<dyn Fn(HttpRequestMessage) -> bool + Sync + Send>>,
-    on_http_access: Option<Arc<dyn Fn(HttpAccessMessage) + Sync + Send>>,
-    on_http_before_access: Option<Arc<dyn Fn(HttpBeforeRequestMessage) -> String + Sync + Send>>,
+    on_media_no_reader: Option<Arc<dyn for<'a> Fn(MediaNoReaderMessage<'a>) + Sync + Send>>,
+    on_http_request: Option<Arc<dyn for<'a> Fn(HttpRequestMessage<'a>) -> bool + Sync + Send>>,
+    on_http_access: Option<Arc<dyn for<'a> Fn(HttpAccessMessage<'a>) + Sync + Send>>,
+    on_http_before_access:
+        Option<Arc<dyn for<'a> Fn(HttpBeforeRequestMessage<'a>) -> String + Sync + Send>>,
     on_rtsp_get_realm: Option<Arc<dyn Fn(RtspGetRealmMessage) + Sync + Send>>,
     on_rtsp_auth: Option<Arc<dyn Fn(RtspAuthMessage) + Sync + Send>>,
     on_record_mp4: Option<Arc<dyn Fn(RecordMp4Message) + Sync + Send>>,
@@ -56,7 +57,10 @@ impl Event {
         unsafe { mk_events_listen(&self.inner as *const mk_events) }
     }
 
-    pub fn on_media_changed(&mut self, cb: impl Fn(MediaChangedMessage) + Sync + Send + 'static) {
+    pub fn on_media_changed(
+        &mut self,
+        cb: impl for<'a> Fn(MediaChangedMessage<'a>) + Sync + Send + 'static,
+    ) {
         self.on_media_changed = Some(Arc::new(cb));
         self.inner.on_mk_media_changed = Some(on_mk_media_changed);
         self.subscribe();
@@ -79,7 +83,7 @@ impl Event {
 
     pub fn on_media_no_reader(
         &mut self,
-        cb: impl Fn(MediaNoReaderMessage) + Sync + Send + 'static,
+        cb: impl for<'a> Fn(MediaNoReaderMessage<'a>) + Sync + Send + 'static,
     ) {
         self.on_media_no_reader = Some(Arc::new(cb));
         self.inner.on_mk_media_no_reader = Some(on_mk_media_no_reader);
@@ -97,7 +101,7 @@ impl Event {
 
     pub fn on_http_request(
         &mut self,
-        cb: impl Fn(HttpRequestMessage) -> bool + Sync + Send + 'static,
+        cb: impl for<'a> Fn(HttpRequestMessage<'a>) -> bool + Sync + Send + 'static,
     ) {
         self.on_http_request = Some(Arc::new(cb));
         self.inner.on_mk_http_request = Some(on_mk_http_request);
@@ -106,7 +110,7 @@ impl Event {
 
     pub fn on_http_before_access(
         &mut self,
-        cb: impl Fn(HttpBeforeRequestMessage) -> String + Sync + Send + 'static,
+        cb: impl for<'a> Fn(HttpBeforeRequestMessage<'a>) -> String + Sync + Send + 'static,
     ) {
         self.on_http_before_access = Some(Arc::new(cb));
         self.inner.on_mk_http_before_access = Some(on_mk_http_before_access);
@@ -115,7 +119,10 @@ impl Event {
 
     /// HTTP file-server access control event: call allow/deny on
     /// [`HttpAccessMessage::invoker`] to authorize or reject the request.
-    pub fn on_http_access(&mut self, cb: impl Fn(HttpAccessMessage) + Sync + Send + 'static) {
+    pub fn on_http_access(
+        &mut self,
+        cb: impl for<'a> Fn(HttpAccessMessage<'a>) + Sync + Send + 'static,
+    ) {
         self.on_http_access = Some(Arc::new(cb));
         self.inner.on_mk_http_access = Some(on_mk_http_access);
         self.subscribe();
@@ -246,7 +253,11 @@ extern "C" fn on_mk_rtc_sctp_received(
     crate::ffi_guard(|| {
         let cb = EVENTS.read().unwrap().on_rtc_sctp_received.clone();
         if let Some(cb) = cb {
-            let data = unsafe { std::slice::from_raw_parts(msg, len) };
+            let data = if msg.is_null() || len == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(msg, len) }
+            };
             cb(RtcSctpStateMessage::Received(
                 rtc_transport.into(),
                 stream_id,
@@ -261,7 +272,11 @@ extern "C" fn on_mk_rtc_sctp_send(rtc_transport: mk_rtc_transport, msg: *const u
     crate::ffi_guard(|| {
         let cb = EVENTS.read().unwrap().on_rtc_sctp_send.clone();
         if let Some(cb) = cb {
-            let data = unsafe { std::slice::from_raw_parts(msg, len) };
+            let data = if msg.is_null() || len == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(msg, len) }
+            };
             cb(RtcSctpStateMessage::Send(
                 rtc_transport.into(),
                 data.to_vec(),
@@ -609,7 +624,7 @@ extern "C" fn on_mk_http_before_access(
             let cap = old_path.len();
             let new_path = cb(HttpBeforeRequestMessage {
                 sender: sender.into(),
-                parser: parser.into(),
+                parser: unsafe { Parser::from_raw(parser) },
                 path: old_path,
             });
 
@@ -631,9 +646,9 @@ extern "C" fn on_mk_http_before_access(
     });
 }
 
-pub struct HttpBeforeRequestMessage {
+pub struct HttpBeforeRequestMessage<'a> {
     pub sender: SockInfo,
-    pub parser: Parser,
+    pub parser: Parser<'a>,
     pub path: String,
 }
 
@@ -648,7 +663,7 @@ extern "C" fn on_mk_http_request(
         if let Some(cb) = cb {
             let res = cb(HttpRequestMessage {
                 sender: sender.into(),
-                parser: parser.into(),
+                parser: unsafe { Parser::from_raw(parser) },
                 invoker: HttpResponseInvoker::from(invoker),
             });
             unsafe { *consumed = res as i32 };
@@ -657,18 +672,18 @@ extern "C" fn on_mk_http_request(
 }
 
 #[derive(Debug)]
-pub struct HttpRequestMessage {
+pub struct HttpRequestMessage<'a> {
     pub sender: SockInfo,
-    pub parser: Parser,
+    pub parser: Parser<'a>,
     pub invoker: HttpResponseInvoker,
 }
 
 /// `on_http_access` event message: sent when the HTTP file server receives a file
 /// or directory access request; use `invoker.allow`/`deny` to control access.
 #[derive(Debug)]
-pub struct HttpAccessMessage {
+pub struct HttpAccessMessage<'a> {
     pub sender: SockInfo,
-    pub parser: Parser,
+    pub parser: Parser<'a>,
     /// Absolute path of the requested file or directory.
     pub path: String,
     /// Whether `path` is a directory.
@@ -688,7 +703,7 @@ extern "C" fn on_mk_http_access(
         if let Some(cb) = cb {
             cb(HttpAccessMessage {
                 sender: sender.into(),
-                parser: parser.into(),
+                parser: unsafe { Parser::from_raw(parser) },
                 path: unsafe { const_ptr_to_string!(path) },
                 is_dir: is_dir != 0,
                 invoker: invoker.into(),
@@ -702,11 +717,7 @@ pub struct HttpResponseInvoker(mk_http_response_invoker, bool);
 
 impl HttpResponseInvoker {
     pub fn invoke(&self, code: i32, headers: Vec<String>, body: &str) {
-        // let header_ptr = as_cstr_array(headers);
-        let cstr_argv: Vec<_> = headers
-            .iter()
-            .map(|arg| std::ffi::CString::new(arg.as_str()).unwrap())
-            .collect();
+        let cstr_argv: Vec<_> = headers.iter().map(|arg| const_str_to_ptr!(arg)).collect();
 
         let mut p_argv: Vec<_> = cstr_argv.iter().map(|arg| arg.as_ptr()).collect();
         p_argv.push(std::ptr::null_mut());
@@ -719,10 +730,7 @@ impl HttpResponseInvoker {
 
     /// Responds with an [`HttpBody`] (string, file, or buffer). `headers` are alternating key/value pairs.
     pub fn respond(&self, code: i32, headers: Vec<String>, body: &HttpBody) {
-        let cstr_argv: Vec<_> = headers
-            .iter()
-            .map(|arg| std::ffi::CString::new(arg.as_str()).unwrap())
-            .collect();
+        let cstr_argv: Vec<_> = headers.iter().map(|arg| const_str_to_ptr!(arg)).collect();
 
         let mut p_argv: Vec<_> = cstr_argv.iter().map(|arg| arg.as_ptr()).collect();
         p_argv.push(std::ptr::null_mut());
@@ -732,11 +740,8 @@ impl HttpResponseInvoker {
 
     /// Responds directly with a local file (ZLMediaKit handles MIME type, Range requests, etc.).
     /// `headers` are alternating key/value pairs.
-    pub fn respond_file(&self, request: &Parser, headers: Vec<String>, file_path: &str) {
-        let cstr_argv: Vec<_> = headers
-            .iter()
-            .map(|arg| std::ffi::CString::new(arg.as_str()).unwrap())
-            .collect();
+    pub fn respond_file(&self, request: &Parser<'_>, headers: Vec<String>, file_path: &str) {
+        let cstr_argv: Vec<_> = headers.iter().map(|arg| const_str_to_ptr!(arg)).collect();
 
         let mut p_argv: Vec<_> = cstr_argv.iter().map(|arg| arg.as_ptr()).collect();
         p_argv.push(std::ptr::null_mut());
@@ -782,18 +787,19 @@ pub(crate) extern "C" fn on_mk_media_changed(
     crate::ffi_guard(|| {
         let cb = EVENTS.read().unwrap().on_media_changed.clone();
         if let Some(cb) = cb {
+            let source = unsafe { MediaSource::from_raw(sender) };
             match regist {
-                0 => cb(MediaChangedMessage::UnRegist(sender.into())),
-                1 => cb(MediaChangedMessage::Regist(sender.into())),
+                0 => cb(MediaChangedMessage::UnRegist(source)),
+                1 => cb(MediaChangedMessage::Regist(source)),
                 _ => {}
             };
         }
     });
 }
 
-pub enum MediaChangedMessage {
-    Regist(MediaSource),
-    UnRegist(MediaSource),
+pub enum MediaChangedMessage<'a> {
+    Regist(MediaSource<'a>),
+    UnRegist(MediaSource<'a>),
 }
 
 pub(crate) extern "C" fn on_mk_media_no_reader(sender: mk_media_source) {
@@ -801,15 +807,15 @@ pub(crate) extern "C" fn on_mk_media_no_reader(sender: mk_media_source) {
         let cb = EVENTS.read().unwrap().on_media_no_reader.clone();
         if let Some(cb) = cb {
             cb(MediaNoReaderMessage {
-                sender: sender.into(),
+                sender: unsafe { MediaSource::from_raw(sender) },
             });
         }
     });
 }
 
 #[derive(Debug)]
-pub struct MediaNoReaderMessage {
-    pub sender: MediaSource,
+pub struct MediaNoReaderMessage<'a> {
+    pub sender: MediaSource<'a>,
 }
 
 pub(crate) extern "C" fn on_mk_media_not_found(

@@ -69,6 +69,14 @@ fn http_requester_local_get() {
     assert_eq!(requester.response_header("X-Test"), "rszlm");
     assert_eq!(requester.response_body(), BODY);
     assert_eq!(requester.response().body(), "hello http requester");
+    assert_eq!(
+        requester
+            .response()
+            .headers()
+            .get("X-Test")
+            .map(String::as_str),
+        Some("rszlm")
+    );
 
     requester.clear();
     let _ = srv.join();

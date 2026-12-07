@@ -3,6 +3,7 @@
 use std::{
     any::Any,
     collections::HashMap,
+    marker::PhantomData,
     os::raw::{c_char, c_int},
     sync::{Arc, RwLock},
 };
@@ -11,7 +12,7 @@ use once_cell::sync::Lazy;
 use rszlm_sys::*;
 
 use crate::{
-    box_to_mut_void_ptr, const_ptr_to_string, const_str_to_ptr,
+    const_ptr_to_string, const_str_to_ptr,
     obj::{Buffer, SockInfo},
     thread::EventThread,
 };
@@ -36,15 +37,42 @@ impl From<TcpType> for mk_tcp_type {
     }
 }
 
-type AnyUserData = Box<dyn Any + Send + Sync>;
+type AnyUserData = Arc<dyn Any + Send + Sync>;
 
-crate::free_boxed_cb!(free_any_user_data, AnyUserData);
+static USER_DATA_MAP: Lazy<RwLock<HashMap<usize, AnyUserData>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
 
-/// Non-owning handle to a ZLMediaKit server-side TCP session (`mk_tcp_session`).
+extern "C" fn free_user_data_tombstone(user_data: *mut ::std::os::raw::c_void) {
+    crate::ffi_guard(|| {
+        if !user_data.is_null() {
+            let key = unsafe { *Box::from_raw(user_data as *mut usize) };
+            USER_DATA_MAP.write().unwrap().remove(&key);
+        }
+    });
+}
+
+fn store_user_data<T: Send + Sync + 'static>(
+    key: usize,
+    data: T,
+    ensure_tombstone: impl FnOnce(*mut ::std::os::raw::c_void),
+) {
+    let mut map = USER_DATA_MAP.write().unwrap();
+    map.insert(key, Arc::new(data));
+    ensure_tombstone(Box::into_raw(Box::new(key)) as *mut ::std::os::raw::c_void);
+}
+
+fn read_user_data<T: 'static, R>(key: usize, f: impl FnOnce(&T) -> R) -> Option<R> {
+    let entry = USER_DATA_MAP.read().unwrap().get(&key).cloned()?;
+    entry.downcast_ref::<T>().map(f)
+}
+
+/// Borrowed handle to a ZLMediaKit server-side TCP session (`mk_tcp_session`).
+///
+/// The lifetime `'a` binds this handle to the callback invocation or [`TcpSessionRef`].
 #[derive(Debug, Clone, Copy)]
-pub struct TcpSession(mk_tcp_session);
+pub struct TcpSession<'a>(mk_tcp_session, PhantomData<&'a ()>);
 
-impl TcpSession {
+impl<'a> TcpSession<'a> {
     /// Returns socket address information for this session.
     pub fn sock_info(&self) -> SockInfo {
         unsafe { SockInfo::from(mk_tcp_session_get_sock_info(self.0)) }
@@ -99,37 +127,28 @@ impl TcpSession {
 
     /// Attaches typed user data to this session (only valid for `tcp_server_start` sessions).
     pub fn set_user_data<T: Send + Sync + 'static>(&self, data: T) {
-        let boxed: AnyUserData = Box::new(data);
-        unsafe {
-            mk_tcp_session_set_user_data2(
-                self.0,
-                box_to_mut_void_ptr!(boxed),
-                Some(free_any_user_data),
-            );
-        }
+        store_user_data(self.0 as usize, data, |tombstone| unsafe {
+            if mk_tcp_session_get_user_data(self.0).is_null() {
+                mk_tcp_session_set_user_data2(self.0, tombstone, Some(free_user_data_tombstone));
+            } else {
+                let _ = Box::from_raw(tombstone as *mut usize);
+            }
+        });
     }
 
     /// Reads previously attached user data of type `T` if present and matching.
     pub fn with_user_data<T: 'static, R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
-        let ptr = unsafe { mk_tcp_session_get_user_data(self.0) };
-        if ptr.is_null() {
-            return None;
-        }
-        let any_ref: &AnyUserData = unsafe { &*(ptr as *const AnyUserData) };
-        any_ref.downcast_ref::<T>().map(f)
+        read_user_data(self.0 as usize, f)
     }
 }
-
-unsafe impl Send for TcpSession {}
-unsafe impl Sync for TcpSession {}
 
 /// Strong reference to a [`TcpSession`] (`mk_tcp_session_ref`).
 pub struct TcpSessionRef(mk_tcp_session_ref);
 
 impl TcpSessionRef {
-    /// Returns the underlying [`TcpSession`] kept alive by this reference.
-    pub fn session(&self) -> TcpSession {
-        TcpSession(unsafe { mk_tcp_session_from_ref(self.0) })
+    /// Returns a [`TcpSession`] view tied to the lifetime of this reference.
+    pub fn session(&self) -> TcpSession<'_> {
+        TcpSession(unsafe { mk_tcp_session_from_ref(self.0) }, PhantomData)
     }
 }
 
@@ -153,16 +172,17 @@ pub fn tcp_server_start(port: u16, tcp_type: TcpType) -> u16 {
 pub static TCP_SERVER_EVENTS: Lazy<RwLock<TcpServerEvents>> =
     Lazy::new(|| RwLock::new(TcpServerEvents::default()));
 
-type TcpServerDataCb = Arc<dyn Fn(u16, TcpSession, Buffer) + Send + Sync>;
-type TcpServerDisconnectCb = Arc<dyn Fn(u16, TcpSession, i32, String) + Send + Sync>;
+type TcpServerSessionCb = Arc<dyn for<'a> Fn(u16, TcpSession<'a>) + Send + Sync>;
+type TcpServerDataCb = Arc<dyn for<'a> Fn(u16, TcpSession<'a>, Buffer) + Send + Sync>;
+type TcpServerDisconnectCb = Arc<dyn for<'a> Fn(u16, TcpSession<'a>, i32, String) + Send + Sync>;
 
 /// Callback registry for custom TCP servers started via [`tcp_server_start`].
 #[derive(Default)]
 pub struct TcpServerEvents {
     inner: mk_tcp_session_events,
-    on_create: Option<Arc<dyn Fn(u16, TcpSession) + Send + Sync>>,
+    on_create: Option<TcpServerSessionCb>,
     on_data: Option<TcpServerDataCb>,
-    on_manager: Option<Arc<dyn Fn(u16, TcpSession) + Send + Sync>>,
+    on_manager: Option<TcpServerSessionCb>,
     on_disconnect: Option<TcpServerDisconnectCb>,
 }
 
@@ -171,19 +191,22 @@ impl TcpServerEvents {
         unsafe { mk_tcp_server_events_listen(&self.inner as *const mk_tcp_session_events) }
     }
 
-    pub fn on_create(&mut self, cb: impl Fn(u16, TcpSession) + Send + Sync + 'static) {
+    pub fn on_create(&mut self, cb: impl for<'a> Fn(u16, TcpSession<'a>) + Send + Sync + 'static) {
         self.on_create = Some(Arc::new(cb));
         self.inner.on_mk_tcp_session_create = Some(on_tcp_session_create);
         self.subscribe();
     }
 
-    pub fn on_data(&mut self, cb: impl Fn(u16, TcpSession, Buffer) + Send + Sync + 'static) {
+    pub fn on_data(
+        &mut self,
+        cb: impl for<'a> Fn(u16, TcpSession<'a>, Buffer) + Send + Sync + 'static,
+    ) {
         self.on_data = Some(Arc::new(cb));
         self.inner.on_mk_tcp_session_data = Some(on_tcp_session_data);
         self.subscribe();
     }
 
-    pub fn on_manager(&mut self, cb: impl Fn(u16, TcpSession) + Send + Sync + 'static) {
+    pub fn on_manager(&mut self, cb: impl for<'a> Fn(u16, TcpSession<'a>) + Send + Sync + 'static) {
         self.on_manager = Some(Arc::new(cb));
         self.inner.on_mk_tcp_session_manager = Some(on_tcp_session_manager);
         self.subscribe();
@@ -191,7 +214,7 @@ impl TcpServerEvents {
 
     pub fn on_disconnect(
         &mut self,
-        cb: impl Fn(u16, TcpSession, i32, String) + Send + Sync + 'static,
+        cb: impl for<'a> Fn(u16, TcpSession<'a>, i32, String) + Send + Sync + 'static,
     ) {
         self.on_disconnect = Some(Arc::new(cb));
         self.inner.on_mk_tcp_session_disconnect = Some(on_tcp_session_disconnect);
@@ -203,7 +226,7 @@ extern "C" fn on_tcp_session_create(server_port: u16, session: mk_tcp_session) {
     crate::ffi_guard(|| {
         let cb = TCP_SERVER_EVENTS.read().unwrap().on_create.clone();
         if let Some(cb) = cb {
-            cb(server_port, TcpSession(session));
+            cb(server_port, TcpSession(session, PhantomData));
         }
     });
 }
@@ -214,7 +237,7 @@ extern "C" fn on_tcp_session_data(server_port: u16, session: mk_tcp_session, buf
         if let Some(cb) = cb {
             // ZLMediaKit passes a stack-allocated shared_ptr address; retain a reference.
             let buf = unsafe { Buffer::from_raw_ref(buffer) };
-            cb(server_port, TcpSession(session), buf);
+            cb(server_port, TcpSession(session, PhantomData), buf);
         }
     });
 }
@@ -223,7 +246,7 @@ extern "C" fn on_tcp_session_manager(server_port: u16, session: mk_tcp_session) 
     crate::ffi_guard(|| {
         let cb = TCP_SERVER_EVENTS.read().unwrap().on_manager.clone();
         if let Some(cb) = cb {
-            cb(server_port, TcpSession(session));
+            cb(server_port, TcpSession(session, PhantomData));
         }
     });
 }
@@ -238,16 +261,16 @@ extern "C" fn on_tcp_session_disconnect(
         let cb = TCP_SERVER_EVENTS.read().unwrap().on_disconnect.clone();
         if let Some(cb) = cb {
             let msg = unsafe { const_ptr_to_string!(msg) };
-            cb(server_port, TcpSession(session), code, msg);
+            cb(server_port, TcpSession(session, PhantomData), code, msg);
         }
     });
 }
 
-/// Non-owning handle to a [`TcpClient`] passed into client callbacks.
+/// Borrowed handle to a [`TcpClient`] tied to the lifetime `'a` of the client or callback.
 #[derive(Debug, Clone, Copy)]
-pub struct TcpClientHandle(mk_tcp_client);
+pub struct TcpClientHandle<'a>(mk_tcp_client, PhantomData<&'a ()>);
 
-impl TcpClientHandle {
+impl<'a> TcpClientHandle<'a> {
     /// Returns socket address information for this client.
     pub fn sock_info(&self) -> SockInfo {
         unsafe { SockInfo::from(mk_tcp_client_get_sock_info(self.0)) }
@@ -271,8 +294,10 @@ impl TcpClientHandle {
         if data.is_empty() {
             return;
         }
+        let len =
+            c_int::try_from(data.len()).expect("TcpClientHandle::send slice exceeds c_int::MAX");
         unsafe {
-            mk_tcp_client_send(self.0, data.as_ptr() as *const c_char, data.len() as c_int);
+            mk_tcp_client_send(self.0, data.as_ptr() as *const c_char, len);
         }
     }
 
@@ -286,8 +311,10 @@ impl TcpClientHandle {
         if data.is_empty() {
             return;
         }
+        let len = c_int::try_from(data.len())
+            .expect("TcpClientHandle::send_safe slice exceeds c_int::MAX");
         unsafe {
-            mk_tcp_client_send_safe(self.0, data.as_ptr() as *const c_char, data.len() as c_int);
+            mk_tcp_client_send_safe(self.0, data.as_ptr() as *const c_char, len);
         }
     }
 
@@ -298,38 +325,31 @@ impl TcpClientHandle {
 
     /// Attaches typed user data to this client.
     pub fn set_user_data<T: Send + Sync + 'static>(&self, data: T) {
-        let boxed: AnyUserData = Box::new(data);
-        unsafe {
-            mk_tcp_client_set_user_data2(
-                self.0,
-                box_to_mut_void_ptr!(boxed),
-                Some(free_any_user_data),
-            );
-        }
+        store_user_data(self.0 as usize, data, |tombstone| unsafe {
+            if mk_tcp_client_get_user_data(self.0).is_null() {
+                mk_tcp_client_set_user_data2(self.0, tombstone, Some(free_user_data_tombstone));
+            } else {
+                let _ = Box::from_raw(tombstone as *mut usize);
+            }
+        });
     }
 
     /// Reads previously attached user data of type `T` if present and matching.
     pub fn with_user_data<T: 'static, R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
-        let ptr = unsafe { mk_tcp_client_get_user_data(self.0) };
-        if ptr.is_null() {
-            return None;
-        }
-        let any_ref: &AnyUserData = unsafe { &*(ptr as *const AnyUserData) };
-        any_ref.downcast_ref::<T>().map(f)
+        read_user_data(self.0 as usize, f)
     }
 }
 
-unsafe impl Send for TcpClientHandle {}
-unsafe impl Sync for TcpClientHandle {}
-
-type TcpClientStatusCb = Arc<dyn Fn(TcpClientHandle, i32, String) + Send + Sync>;
+type TcpClientStatusCb = Arc<dyn for<'a> Fn(TcpClientHandle<'a>, i32, String) + Send + Sync>;
+type TcpClientDataCb = Arc<dyn for<'a> Fn(TcpClientHandle<'a>, Buffer) + Send + Sync>;
+type TcpClientManagerCb = Arc<dyn for<'a> Fn(TcpClientHandle<'a>) + Send + Sync>;
 
 #[derive(Default)]
 struct TcpClientCallbacks {
     on_connect: Option<TcpClientStatusCb>,
     on_disconnect: Option<TcpClientStatusCb>,
-    on_data: Option<Arc<dyn Fn(TcpClientHandle, Buffer) + Send + Sync>>,
-    on_manager: Option<Arc<dyn Fn(TcpClientHandle) + Send + Sync>>,
+    on_data: Option<TcpClientDataCb>,
+    on_manager: Option<TcpClientManagerCb>,
 }
 
 static TCP_CLIENT_CALLBACKS: Lazy<RwLock<HashMap<usize, Arc<TcpClientCallbacks>>>> =
@@ -344,7 +364,7 @@ extern "C" fn on_tcp_client_connect(client: mk_tcp_client, code: c_int, msg: *co
             .and_then(|c| c.on_connect.clone());
         if let Some(cb) = cb {
             let msg = unsafe { const_ptr_to_string!(msg) };
-            cb(TcpClientHandle(client), code, msg);
+            cb(TcpClientHandle(client, PhantomData), code, msg);
         }
     });
 }
@@ -358,7 +378,7 @@ extern "C" fn on_tcp_client_disconnect(client: mk_tcp_client, code: c_int, msg: 
             .and_then(|c| c.on_disconnect.clone());
         if let Some(cb) = cb {
             let msg = unsafe { const_ptr_to_string!(msg) };
-            cb(TcpClientHandle(client), code, msg);
+            cb(TcpClientHandle(client, PhantomData), code, msg);
         }
     });
 }
@@ -373,7 +393,7 @@ extern "C" fn on_tcp_client_data(client: mk_tcp_client, buffer: mk_buffer) {
         if let Some(cb) = cb {
             // ZLMediaKit passes a stack-allocated shared_ptr address; retain a reference.
             let buf = unsafe { Buffer::from_raw_ref(buffer) };
-            cb(TcpClientHandle(client), buf);
+            cb(TcpClientHandle(client, PhantomData), buf);
         }
     });
 }
@@ -386,7 +406,7 @@ extern "C" fn on_tcp_client_manager(client: mk_tcp_client) {
             .get(&(client as usize))
             .and_then(|c| c.on_manager.clone());
         if let Some(cb) = cb {
-            cb(TcpClientHandle(client));
+            cb(TcpClientHandle(client, PhantomData));
         }
     });
 }
@@ -408,7 +428,7 @@ impl TcpClientBuilder {
 
     pub fn on_connect(
         mut self,
-        cb: impl Fn(TcpClientHandle, i32, String) + Send + Sync + 'static,
+        cb: impl for<'a> Fn(TcpClientHandle<'a>, i32, String) + Send + Sync + 'static,
     ) -> Self {
         self.callbacks.on_connect = Some(Arc::new(cb));
         self
@@ -416,18 +436,24 @@ impl TcpClientBuilder {
 
     pub fn on_disconnect(
         mut self,
-        cb: impl Fn(TcpClientHandle, i32, String) + Send + Sync + 'static,
+        cb: impl for<'a> Fn(TcpClientHandle<'a>, i32, String) + Send + Sync + 'static,
     ) -> Self {
         self.callbacks.on_disconnect = Some(Arc::new(cb));
         self
     }
 
-    pub fn on_data(mut self, cb: impl Fn(TcpClientHandle, Buffer) + Send + Sync + 'static) -> Self {
+    pub fn on_data(
+        mut self,
+        cb: impl for<'a> Fn(TcpClientHandle<'a>, Buffer) + Send + Sync + 'static,
+    ) -> Self {
         self.callbacks.on_data = Some(Arc::new(cb));
         self
     }
 
-    pub fn on_manager(mut self, cb: impl Fn(TcpClientHandle) + Send + Sync + 'static) -> Self {
+    pub fn on_manager(
+        mut self,
+        cb: impl for<'a> Fn(TcpClientHandle<'a>) + Send + Sync + 'static,
+    ) -> Self {
         self.callbacks.on_manager = Some(Arc::new(cb));
         self
     }
@@ -469,9 +495,9 @@ impl TcpClientBuilder {
 pub struct TcpClient(mk_tcp_client);
 
 impl TcpClient {
-    /// Returns a non-owning handle to this client.
-    pub fn handle(&self) -> TcpClientHandle {
-        TcpClientHandle(self.0)
+    /// Returns a borrowed handle tied to the lifetime of this client.
+    pub fn handle(&self) -> TcpClientHandle<'_> {
+        TcpClientHandle(self.0, PhantomData)
     }
 
     /// Returns socket address information for this client.

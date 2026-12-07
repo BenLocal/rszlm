@@ -52,6 +52,8 @@ fn decoder_and_swscale_decode_h264() {
     let first = &frames[0];
     assert_eq!(first.width(), 16);
     assert_eq!(first.height(), 16);
+    assert!(first.plane_data(99).is_null());
+    assert_eq!(first.line_size(99), 0);
 
     // AV_PIX_FMT_BGR24 == 3
     let sws = SwsScale::new(3, 0, 0);

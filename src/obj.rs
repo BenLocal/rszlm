@@ -1,6 +1,6 @@
 use std::{
-    cell::RefCell,
     collections::HashMap,
+    marker::PhantomData,
     os::raw::c_char,
     ptr::{self, null_mut},
 };
@@ -90,9 +90,17 @@ impl From<mk_media_info> for MediaInfo {
 }
 
 #[derive(Debug)]
-pub struct MediaSource(mk_media_source);
+pub struct MediaSource<'a>(mk_media_source, PhantomData<&'a ()>);
 
-impl MediaSource {
+impl<'a> MediaSource<'a> {
+    /// Wraps a borrowed `mk_media_source` pointer valid for lifetime `'a`.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for the entire lifetime `'a`.
+    pub(crate) unsafe fn from_raw(ptr: mk_media_source) -> Self {
+        Self(ptr, PhantomData)
+    }
+
     pub fn schema(&self) -> String {
         unsafe { const_ptr_to_string!(mk_media_source_get_schema(self.0)) }
     }
@@ -262,9 +270,9 @@ impl MediaSource {
     /// reference is only valid inside `cb`. Extract any needed data within the closure.
     pub fn find<F>(schema: &str, vhost: &str, app: &str, stream: &str, from_mp4: bool, cb: F)
     where
-        F: FnOnce(Option<&MediaSource>),
+        F: FnOnce(Option<&MediaSource<'_>>),
     {
-        extern "C" fn find_trampoline<F: FnOnce(Option<&MediaSource>)>(
+        extern "C" fn find_trampoline<F: FnOnce(Option<&MediaSource<'_>>)>(
             user_data: *mut ::std::os::raw::c_void,
             ctx: mk_media_source,
         ) {
@@ -274,7 +282,7 @@ impl MediaSource {
                     if ctx.is_null() {
                         f(None);
                     } else {
-                        let src = MediaSource::from(ctx);
+                        let src = MediaSource::from_raw(ctx);
                         f(Some(&src));
                     }
                 }
@@ -308,25 +316,25 @@ impl MediaSource {
         app: Option<&str>,
         stream: Option<&str>,
     ) where
-        F: FnMut(&MediaSource),
+        F: FnMut(&MediaSource<'_>),
     {
-        extern "C" fn for_each_trampoline<F: FnMut(&MediaSource)>(
+        extern "C" fn for_each_trampoline<F: FnMut(&MediaSource<'_>)>(
             user_data: *mut ::std::os::raw::c_void,
             ctx: mk_media_source,
         ) {
             crate::ffi_guard(|| unsafe {
                 if !ctx.is_null() {
                     let cb = &mut *(user_data as *mut F);
-                    let src = MediaSource::from(ctx);
+                    let src = MediaSource::from_raw(ctx);
                     cb(&src);
                 }
             });
         }
 
-        let schema = schema.map(|s| std::ffi::CString::new(s).unwrap());
-        let vhost = vhost.map(|s| std::ffi::CString::new(s).unwrap());
-        let app = app.map(|s| std::ffi::CString::new(s).unwrap());
-        let stream = stream.map(|s| std::ffi::CString::new(s).unwrap());
+        let schema = schema.map(|s| const_str_to_ptr!(s));
+        let vhost = vhost.map(|s| const_str_to_ptr!(s));
+        let app = app.map(|s| const_str_to_ptr!(s));
+        let stream = stream.map(|s| const_str_to_ptr!(s));
         unsafe {
             mk_media_source_for_each(
                 &mut cb as *mut _ as *mut ::std::os::raw::c_void,
@@ -341,12 +349,6 @@ impl MediaSource {
 
     pub(crate) fn inner(&self) -> mk_media_source {
         self.0
-    }
-}
-
-impl From<mk_media_source> for MediaSource {
-    fn from(value: mk_media_source) -> Self {
-        Self(value)
     }
 }
 
@@ -641,9 +643,17 @@ impl From<mk_http_access_path_invoker> for HttpAccessPathInvoker {
 }
 
 #[derive(Debug)]
-pub struct Parser(mk_parser);
+pub struct Parser<'a>(mk_parser, PhantomData<&'a ()>);
 
-impl Parser {
+impl<'a> Parser<'a> {
+    /// Wraps a borrowed `mk_parser` pointer valid for lifetime `'a`.
+    ///
+    /// # Safety
+    /// `ptr` must remain valid for the entire lifetime `'a`.
+    pub(crate) unsafe fn from_raw(ptr: mk_parser) -> Self {
+        Self(ptr, PhantomData)
+    }
+
     pub(crate) fn inner(&self) -> mk_parser {
         self.0
     }
@@ -679,47 +689,26 @@ impl Parser {
     }
 
     pub fn headers(&self) -> HashMap<String, String> {
-        let headers = std::rc::Rc::new(RefCell::new(HashMap::new()));
+        extern "C" fn on_header(
+            user_data: *mut ::std::os::raw::c_void,
+            key: *const ::std::os::raw::c_char,
+            val: *const ::std::os::raw::c_char,
+        ) {
+            crate::ffi_guard(|| unsafe {
+                let map = &mut *(user_data as *mut HashMap<String, String>);
+                map.insert(const_ptr_to_string!(key), const_ptr_to_string!(val));
+            });
+        }
 
-        self.headers_for_each(Box::new({
-            let headers_clone = headers.clone();
-            move |key, val| {
-                headers_clone.borrow_mut().insert(key, val);
-            }
-        }));
-
-        let tmp = headers.as_ref().borrow().to_owned();
-        tmp
-    }
-
-    fn headers_for_each(&self, cb: ParserHeadersForEachCallbackFn) {
+        let mut headers = HashMap::new();
         unsafe {
             mk_parser_headers_for_each(
                 self.0,
-                Some(parser_headers_for_each),
-                box_to_mut_void_ptr!(cb),
-            )
+                Some(on_header),
+                &mut headers as *mut _ as *mut ::std::os::raw::c_void,
+            );
         }
-    }
-}
-
-type ParserHeadersForEachCallbackFn = Box<dyn Fn(String, String) + 'static>;
-extern "C" fn parser_headers_for_each(
-    user_data: *mut ::std::os::raw::c_void,
-    key: *const ::std::os::raw::c_char,
-    val: *const ::std::os::raw::c_char,
-) {
-    crate::ffi_guard(|| unsafe {
-        let cb: &ParserHeadersForEachCallbackFn = std::mem::transmute(user_data);
-        let key = const_ptr_to_string!(key);
-        let val = const_ptr_to_string!(val);
-        cb(key, val);
-    });
-}
-
-impl From<mk_parser> for Parser {
-    fn from(value: mk_parser) -> Self {
-        Parser(value)
+        headers
     }
 }
 

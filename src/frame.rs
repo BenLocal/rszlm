@@ -250,8 +250,11 @@ unsafe extern "C" fn on_mk_h264_splitter_frame(
     size: ::std::os::raw::c_int,
 ) {
     crate::ffi_guard(|| unsafe {
+        if frame.is_null() || size <= 0 {
+            return;
+        }
         let data = std::slice::from_raw_parts(frame as *const u8, size as usize);
-        let cb: &mut OnH264SplitterFrameFn = std::mem::transmute(user_data);
+        let cb: &mut OnH264SplitterFrameFn = &mut *(user_data as *mut OnH264SplitterFrameFn);
         cb(data);
     });
 }
@@ -272,9 +275,11 @@ impl H264Splitter {
     }
 
     pub fn input(&self, data: &[u8]) {
-        unsafe {
-            mk_h264_splitter_input_data(self.0, data.as_ptr() as *const c_char, data.len() as i32)
+        if data.is_empty() {
+            return;
         }
+        let len = i32::try_from(data.len()).expect("H264Splitter::input slice exceeds i32::MAX");
+        unsafe { mk_h264_splitter_input_data(self.0, data.as_ptr() as *const c_char, len) }
     }
 }
 
@@ -286,5 +291,7 @@ impl Drop for H264Splitter {
     }
 }
 
+// The inner C splitter can be moved across threads, but `input` fires a shared
+// `&mut OnH264SplitterFrameFn` closure without internal synchronization, so implement
+// `Send` without `Sync`.
 unsafe impl Send for H264Splitter {}
-unsafe impl Sync for H264Splitter {}
