@@ -109,10 +109,90 @@ fn prebuilt_url() -> String {
     }
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn verify_prebuilt_sha256(url: &str, bytes: &[u8]) -> io::Result<()> {
+    let actual = sha256_hex(bytes);
+
+    if let Ok(expected) = env::var("ZLM_SHA256") {
+        let expected = expected.trim().to_ascii_lowercase();
+        if !expected.is_empty() {
+            if actual != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("SHA-256 mismatch for {url}: expected {expected}, got {actual}"),
+                ));
+            }
+            return Ok(());
+        }
+    }
+
+    let Some(slash) = url.rfind('/') else {
+        println!(
+            "cargo:warning=checksums.sha256 unavailable for {url}; set ZLM_SHA256 to enforce checksum verification"
+        );
+        return Ok(());
+    };
+    let checksums_url = format!("{}/checksums.sha256", &url[..slash]);
+    let filename = &url[slash + 1..];
+
+    let Ok(resp) = ureq::get(&checksums_url).call() else {
+        println!(
+            "cargo:warning=checksums.sha256 unavailable at {checksums_url}; set ZLM_SHA256 to enforce checksum verification"
+        );
+        return Ok(());
+    };
+    let Ok(text) = resp.into_body().read_to_string() else {
+        println!(
+            "cargo:warning=checksums.sha256 unreadable at {checksums_url}; set ZLM_SHA256 to enforce checksum verification"
+        );
+        return Ok(());
+    };
+
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(expected), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if name.trim_start_matches("./") == filename {
+            let expected = expected.to_ascii_lowercase();
+            if actual != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "SHA-256 mismatch for {filename} ({url}): expected {expected}, got {actual}"
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+    }
+
+    println!(
+        "cargo:warning=checksum entry for {filename} not found in {checksums_url}; set ZLM_SHA256 to enforce checksum verification"
+    );
+    Ok(())
+}
+
+fn run_checked(cmd: &mut Command, label: &str) -> io::Result<()> {
+    let status = cmd.status()?;
+    if !status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("{label} failed with exit status: {status}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Download and extract a prebuilt ZLMediaKit release into `src_install_path()`,
 /// producing the same `include/` + `lib/` layout the rest of the build expects.
 ///
-/// Implemented entirely with Rust crates (`ureq` + `flate2`/`tar` + `zip`) so the
+/// Implemented entirely with Rust crates (`ureq` + `sha2` + `flate2`/`tar` + `zip`) so the
 /// build does not depend on external `curl`/`tar`/`unzip` executables.
 fn download_prebuilt(url: &str) -> io::Result<()> {
     let install = src_install_path();
@@ -135,13 +215,14 @@ fn download_prebuilt(url: &str) -> io::Result<()> {
     // owned body reader: streams without ureq's default 10 MB read cap
     let (_, body) = resp.into_parts();
     let mut reader = body.into_reader();
+    let mut buf = Vec::new();
+    reader.read_to_end(&mut buf)?;
+
+    verify_prebuilt_sha256(url, &buf)?;
 
     // archive layout is `./include/...` and `./lib/...` at the top level
     if is_zip {
-        // zip needs Read + Seek, so buffer the archive in memory first
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf)?;
-        let mut zip = zip::ZipArchive::new(io::Cursor::new(buf)).map_err(|e| {
+        let mut zip = zip::ZipArchive::new(io::Cursor::new(&buf)).map_err(|e| {
             io::Error::new(io::ErrorKind::Other, format!("invalid zip archive: {e}"))
         })?;
         zip.extract(&tmp).map_err(|e| {
@@ -151,8 +232,7 @@ fn download_prebuilt(url: &str) -> io::Result<()> {
             )
         })?;
     } else {
-        // stream gzip -> tar straight to disk, no intermediate buffer
-        let gz = flate2::read::GzDecoder::new(reader);
+        let gz = flate2::read::GzDecoder::new(io::Cursor::new(&buf));
         tar::Archive::new(gz).unpack(&tmp)?;
     }
 
@@ -173,21 +253,25 @@ fn build() -> io::Result<()> {
     }
 
     if !&src.exists() {
-        Command::new("git")
-            .arg("clone")
-            .arg("--depth")
-            .arg("1")
-            .arg(git_src())
-            .current_dir(&src.parent().unwrap())
-            .status()?;
+        run_checked(
+            Command::new("git")
+                .arg("clone")
+                .arg("--depth")
+                .arg("1")
+                .arg(git_src())
+                .current_dir(&src.parent().unwrap()),
+            "git clone ZLMediaKit",
+        )?;
 
-        Command::new("git")
-            .arg("submodule")
-            // --recursive: ZLMediaKit has nested submodules (matches build_zlm.sh);
-            // without it a from-source build can fail on missing nested sources.
-            .args(vec!["update", "--init", "--recursive"])
-            .current_dir(src)
-            .status()?;
+        run_checked(
+            Command::new("git")
+                .arg("submodule")
+                // --recursive: ZLMediaKit has nested submodules (matches build_zlm.sh);
+                // without it a from-source build can fail on missing nested sources.
+                .args(["update", "--init", "--recursive"])
+                .current_dir(&src),
+            "git submodule update ZLMediaKit",
+        )?;
     }
 
     let mut cmake = cmake::Config::new(&src_path());
@@ -401,6 +485,7 @@ fn buildgen() {
     for var in [
         "ZLM_DIR",
         "ZLM_RELEASE_URL",
+        "ZLM_SHA256",
         "ZLM_BRANCH",
         "ZLM_BUILD_FROM_SOURCE",
         "ZLM_GIT",
@@ -506,14 +591,16 @@ fn build_srtp() {
 
     // download from github
     if !&out_dir().join("libsrtp").exists() {
-        Command::new("git")
-            .arg("clone")
-            .arg("-b")
-            .arg("v2.3.0")
-            .arg(git_url)
-            .current_dir(&out_dir())
-            .status()
-            .unwrap();
+        run_checked(
+            Command::new("git")
+                .arg("clone")
+                .arg("-b")
+                .arg("v2.3.0")
+                .arg(git_url)
+                .current_dir(&out_dir()),
+            "git clone libsrtp",
+        )
+        .unwrap();
     }
 
     println!("env: {:?}", env::vars());
