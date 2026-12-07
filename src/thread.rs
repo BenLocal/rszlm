@@ -36,7 +36,7 @@ extern "C" fn on_async_once(user_data: *mut ::std::os::raw::c_void) {
 /// The lifetime `'a` ties borrowed handles (e.g. from a [`ThreadPool`],
 /// [`TcpSession`](crate::tcp::TcpSession), or [`Media`](crate::media::Media)) to
 /// their owner; pool-backed handles have `'static` lifetime.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EventThread<'a> {
     inner: mk_thread,
     _marker: PhantomData<&'a ()>,

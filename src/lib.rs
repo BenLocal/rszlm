@@ -124,25 +124,43 @@ pub const DEFAULT_VHOST: &str = "__defaultVhost__";
 
 #[cfg(test)]
 pub(crate) mod test_helpers {
-    use std::sync::Once;
+    use std::sync::{Once, OnceLock};
+
+    const TEST_THREAD_NUM: usize = 2;
 
     static INIT: Once = Once::new();
+    static POOL_THREADS: OnceLock<Vec<crate::thread::EventThread<'static>>> = OnceLock::new();
+
+    fn collect_pool_threads(
+        fetch: fn() -> crate::thread::EventThread<'static>,
+        expected: usize,
+    ) -> Vec<crate::thread::EventThread<'static>> {
+        let mut threads = Vec::with_capacity(expected);
+        for _ in 0..expected * 4 {
+            let t = fetch();
+            if !threads.contains(&t) {
+                threads.push(t);
+                if threads.len() == expected {
+                    break;
+                }
+            }
+        }
+        threads
+    }
 
     extern "C" fn cleanup_zlm_servers() {
         crate::server::stop_all_server();
-        // On POSIX, drain async socket-close callbacks posted to the pollers before
-        // `~EventPollerPool` runs during static destruction so no poller thread stays
-        // detached in `_pending_delete`. Skip on Windows, where `ExitProcess` may
-        // terminate background threads before teardown completes.
+        // On POSIX, flush async socket-close callbacks queued across every poller
+        // thread before `~EventPollerPool` runs during static destruction so no poller
+        // thread stays detached in `_pending_delete`. Skip on Windows, where
+        // `ExitProcess` terminates background threads before `atexit` handlers run.
         #[cfg(not(target_os = "windows"))]
-        for _ in 0..2 {
-            for _ in 0..4 {
-                crate::thread::EventThread::from_pool().sync_do(|| {});
+        if let Some(threads) = POOL_THREADS.get() {
+            for _ in 0..2 {
+                for t in threads {
+                    t.sync_do(|| {});
+                }
             }
-            for _ in 0..4 {
-                crate::thread::EventThread::from_work_pool().sync_do(|| {});
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
@@ -154,14 +172,19 @@ pub(crate) mod test_helpers {
     pub(crate) fn init_zlm() {
         INIT.call_once(|| {
             crate::init::EnvInitBuilder::new()
-                .thread_num(2)
+                .thread_num(TEST_THREAD_NUM as i32)
                 .log_level(2)
                 .log_mask((rszlm_sys::LOG_CONSOLE | rszlm_sys::LOG_CALLBACK) as i32)
                 .build();
             // Eagerly construct EventPollerPool/WorkThreadPool Meyer's singletons before
             // registering `atexit` so LIFO teardown stops global servers while pollers are alive.
-            let _ = crate::thread::EventThread::from_pool();
-            let _ = crate::thread::EventThread::from_work_pool();
+            let mut all_threads =
+                collect_pool_threads(crate::thread::EventThread::from_pool, TEST_THREAD_NUM);
+            all_threads.extend(collect_pool_threads(
+                crate::thread::EventThread::from_work_pool,
+                TEST_THREAD_NUM,
+            ));
+            let _ = POOL_THREADS.set(all_threads);
             unsafe {
                 atexit(cleanup_zlm_servers);
             }

@@ -245,6 +245,17 @@ fn build() -> io::Result<()> {
     Ok(())
 }
 
+fn copy_if_changed(src: &std::path::Path, dst: &std::path::Path) {
+    if let (Ok(sm), Ok(dm)) = (std::fs::metadata(src), std::fs::metadata(dst)) {
+        let same_size = sm.len() == dm.len();
+        let up_to_date = matches!((sm.modified(), dm.modified()), (Ok(st), Ok(dt)) if dt >= st);
+        if same_size && up_to_date {
+            return;
+        }
+    }
+    let _ = std::fs::copy(src, dst);
+}
+
 fn copy_runtime_libs(
     src_dir: &std::path::Path,
     dst_dir: &std::path::Path,
@@ -254,7 +265,7 @@ fn copy_runtime_libs(
     if std::fs::create_dir_all(dst_dir).is_err() {
         return;
     }
-    let _ = std::fs::copy(src_dir.join(so_name), dst_dir.join(so_name));
+    copy_if_changed(&src_dir.join(so_name), &dst_dir.join(so_name));
     if target_os == "windows" {
         if let Ok(entries) = std::fs::read_dir(src_dir) {
             for entry in entries.flatten() {
@@ -266,7 +277,7 @@ fn copy_runtime_libs(
                         .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
                 {
                     if let Some(name) = path.file_name() {
-                        let _ = std::fs::copy(&path, dst_dir.join(name));
+                        copy_if_changed(&path, &dst_dir.join(name));
                     }
                 }
             }
@@ -278,10 +289,10 @@ fn link_dynamic(zlm_link_path: &PathBuf) {
     println!("cargo:rustc-link-lib=dylib=mk_api");
 
     // Cargo adds native search paths inside OUT_DIR / target to PATH and
-    // LD_LIBRARY_PATH / DYLD_FALLBACK_LIBRARY_PATH when running tests/binaries,
-    // so stage runtime libs into OUT_DIR/runtime-lib (works even when ZLM_DIR is
-    // outside target/ or Cargo nests build/<pkg>/<hash>/out). Also copy into
-    // target/<profile>/deps for legacy direct invocation.
+    // LD_LIBRARY_PATH / DYLD_FALLBACK_LIBRARY_PATH when running tests/binaries.
+    // When `src_dir` is already inside `OUT_DIR`, reuse it directly; when an
+    // external `ZLM_DIR` is used, stage runtime DLLs/shared libs into
+    // `OUT_DIR/runtime-lib`. Also sync into `target/<profile>/deps` for direct runs.
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let so_name = match target_os.as_str() {
         "windows" => "mk_api.dll",
@@ -302,12 +313,21 @@ fn link_dynamic(zlm_link_path: &PathBuf) {
         .find(|p| p.file_name().is_some_and(|n| n == "build"))
         .and_then(|p| p.parent());
     if let Some(src_dir) = runtime_dir {
-        let runtime_out = out.join("runtime-lib");
-        copy_runtime_libs(&src_dir, &runtime_out, so_name, &target_os);
-        println!(
-            "cargo:rustc-link-search=native={}",
-            runtime_out.to_string_lossy()
-        );
+        if src_dir.starts_with(&out) {
+            if src_dir != *zlm_link_path {
+                println!(
+                    "cargo:rustc-link-search=native={}",
+                    src_dir.to_string_lossy()
+                );
+            }
+        } else {
+            let runtime_out = out.join("runtime-lib");
+            copy_runtime_libs(&src_dir, &runtime_out, so_name, &target_os);
+            println!(
+                "cargo:rustc-link-search=native={}",
+                runtime_out.to_string_lossy()
+            );
+        }
         if let Some(profile_dir) = profile_dir {
             copy_runtime_libs(&src_dir, &profile_dir.join("deps"), so_name, &target_os);
         }

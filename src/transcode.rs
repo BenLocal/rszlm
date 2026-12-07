@@ -6,7 +6,11 @@
 
 use rszlm_sys::*;
 
-use crate::{box_to_mut_void_ptr, frame::Frame, obj::Track};
+use crate::{
+    box_to_mut_void_ptr,
+    frame::Frame,
+    obj::{CodecId, Track},
+};
 
 /// FFmpeg decoder (`mk_decoder`).
 ///
@@ -20,12 +24,44 @@ pub struct Decoder {
 impl Decoder {
     /// Creates a decoder; `thread_num == 0` selects the count automatically.
     /// Returns `None` on failure (e.g. unsupported codec).
+    ///
+    /// Note: ZLMediaKit tries hardware decoders (`*_nvmpi`, `*_cuvid`,
+    /// `*_videotoolbox`, `*_qsv`) before software decoders. In headless/VM
+    /// environments where a hardware decoder can open without working hardware,
+    /// use [`Decoder::software`] or [`Decoder::with_codec_preference`].
     pub fn new(track: &Track, thread_num: i32) -> Option<Self> {
         let ctx = unsafe { mk_decoder_create(track.inner(), thread_num) };
         (!ctx.is_null()).then_some(Self {
             ctx,
             flush_on_drop: false,
         })
+    }
+
+    /// Creates a software-first decoder for `track`, bypassing hardware decoder
+    /// probes such as `*_qsv` or `*_cuvid` that can fail at packet decode time on
+    /// headless hosts. Falls back to [`Decoder::new`] for codecs without an
+    /// explicit software override.
+    pub fn software(track: &Track, thread_num: i32) -> Option<Self> {
+        let codec_id = track.get_codec_id();
+        let table: [(CodecId, &[&str]); 10] = [
+            (CodecId::H264, &["h264", "libopenh264"]),
+            (CodecId::H265, &["hevc"]),
+            (CodecId::VP8, &["vp8"]),
+            (CodecId::VP9, &["vp9"]),
+            (CodecId::AV1, &["av1", "libdav1d"]),
+            (CodecId::JPEG, &["mjpeg"]),
+            (CodecId::AAC, &["aac"]),
+            (CodecId::G711A, &["pcm_alaw"]),
+            (CodecId::G711U, &["pcm_mulaw"]),
+            (CodecId::Opus, &["opus"]),
+        ];
+        let prefs = table.into_iter().find_map(|(id, names)| {
+            (<CodecId as Into<i32>>::into(id) == codec_id).then_some(names)
+        });
+        match prefs {
+            Some(names) => Self::with_codec_preference(track, thread_num, names),
+            None => Self::new(track, thread_num),
+        }
     }
 
     /// Creates a decoder with an ordered list of preferred FFmpeg codec names
@@ -38,7 +74,7 @@ impl Decoder {
     ) -> Option<Self> {
         let names: Vec<std::ffi::CString> = codec_names
             .iter()
-            .map(|s| std::ffi::CString::new(s.as_bytes().to_vec()).unwrap())
+            .filter_map(|s| std::ffi::CString::new(s.as_bytes()).ok())
             .collect();
         let mut ptrs: Vec<*const std::os::raw::c_char> = names.iter().map(|s| s.as_ptr()).collect();
         ptrs.push(std::ptr::null());
@@ -115,7 +151,7 @@ crate::free_boxed_cb!(free_on_decode_cb, OnDecodeCallbackFn);
 
 extern "C" fn on_decode_frame(user_data: *mut ::std::os::raw::c_void, frame: mk_frame_pix) {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnDecodeCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnDecodeCallbackFn = &mut *(user_data as *mut OnDecodeCallbackFn);
         // Callback argument is borrowed: retain a ref for the closure; `FramePix::drop` releases it.
         cb(FramePix(mk_frame_pix_ref(frame)));
     });

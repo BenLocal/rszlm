@@ -23,9 +23,9 @@ fn decoder_and_swscale_decode_h264() {
     track.input_frame(&Frame::new(CodecId::H264, 0, 0, H264_PPS));
     track.input_frame(&Frame::new(CodecId::H264, 0, 0, H264_IDR));
 
-    // Force software H264 because headless CI VMs may open `h264_qsv` and then reject packets.
-    let mut decoder = Decoder::with_codec_preference(&track, 1, &["h264"])
-        .expect("expected software H264 decoder to initialize");
+    // Force software decoding so headless VMs do not pick a hardware decoder stub (e.g. h264_qsv).
+    let mut decoder =
+        Decoder::software(&track, 1).expect("expected software H264 decoder to initialize");
     assert!(!decoder.av_codec_context().is_null());
     decoder.set_max_async_frame_size(16);
     decoder.set_flush_on_drop(true);
@@ -62,6 +62,6 @@ fn decoder_and_swscale_decode_h264() {
     assert_eq!(bgr.height(), 16);
     assert_eq!(bgr.format(), 3);
 
-    let default_dec = Decoder::new(&track, 1);
-    assert!(default_dec.is_some());
+    assert!(Decoder::with_codec_preference(&track, 1, &["h264"]).is_some());
+    assert!(Decoder::new(&track, 1).is_some());
 }

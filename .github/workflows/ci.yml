@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   # Latest prebuilt ZLMediaKit release (dynamic libmk_api). Matches
@@ -13,59 +17,50 @@ env:
   ZLM_RELEASE_URL: https://github.com/BenLocal/ZLMediaKit-Build/releases/latest/download
 
 jobs:
-  # Linux x86_64 with full master prebuilt (WebRTC + FFmpeg 4).
-  # The master Linux prebuilt targets Bullseye FFmpeg 4 sonames (libavcodec.so.58 etc.),
-  # which match ubuntu-22.04 native apt packages.
-  test-linux-amd64:
-    name: test / ubuntu-22.04 (full)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install system deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y llvm-dev libclang-dev clang \
-            libavcodec58 libavutil56 libswscale5 libswresample3 libavfilter7
-      - name: Test (default features)
-        run: cargo test -p rszlm --lib --verbose
-      - name: Test (webrtc, transcode)
-        run: cargo test -p rszlm --lib --features webrtc,transcode --verbose
-
-  # Linux x86_64 and arm64 using the noffmpeg prebuilt archive (no libav* runtime deps),
-  # covering ubuntu-latest (24.04 x86_64, incl. workspace + GStreamer examples) and
-  # ubuntu-24.04-arm (24.04 arm64).
-  test-linux-noffmpeg:
-    name: test / ${{ matrix.os }} (${{ matrix.arch }}, noffmpeg)
+  # Linux test matrix:
+  # - ubuntu-22.04 uses the full master prebuilt (WebRTC + Bullseye FFmpeg 4 sonames).
+  # - ubuntu-latest (amd64) and ubuntu-24.04-arm (arm64) use the noffmpeg prebuilt
+  #   (ubuntu-latest also installs GStreamer and compiles workspace examples).
+  test-linux:
+    name: test / ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            arch: amd64
-          - os: ubuntu-24.04-arm
-            arch: arm64
+          - name: ubuntu-22.04 (full)
+            os: ubuntu-22.04
+            zlm_url: https://github.com/BenLocal/ZLMediaKit-Build/releases/latest/download
+            extra_apt: libavcodec58 libavutil56 libswscale5 libswresample3 libavfilter7
+            test_features: webrtc,transcode
+            build_workspace: false
+          - name: ubuntu-latest (amd64, noffmpeg)
+            os: ubuntu-latest
+            zlm_url: https://github.com/BenLocal/ZLMediaKit-Build/releases/latest/download/zlmediakit_master_linux_amd64_noffmpeg_latest.tar.gz
+            extra_apt: libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+            test_features: webrtc
+            build_workspace: true
+          - name: ubuntu-24.04-arm (arm64, noffmpeg)
+            os: ubuntu-24.04-arm
+            zlm_url: https://github.com/BenLocal/ZLMediaKit-Build/releases/latest/download/zlmediakit_master_linux_arm64_noffmpeg_latest.tar.gz
+            extra_apt: ""
+            test_features: webrtc
+            build_workspace: false
     env:
-      ZLM_RELEASE_URL: https://github.com/BenLocal/ZLMediaKit-Build/releases/latest/download/zlmediakit_master_linux_${{ matrix.arch }}_noffmpeg_latest.tar.gz
+      ZLM_RELEASE_URL: ${{ matrix.zlm_url }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install system deps
-        run: sudo apt-get update && sudo apt-get install -y llvm-dev libclang-dev clang
-      - name: Install GStreamer deps (ubuntu-latest)
-        if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get install -y libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+        run: sudo apt-get update && sudo apt-get install -y llvm-dev libclang-dev clang ${{ matrix.extra_apt }}
       - name: Test (default features)
         run: cargo test -p rszlm --lib --verbose
-      - name: Test (webrtc)
-        run: cargo test -p rszlm --lib --features webrtc --verbose
+      - name: Test (${{ matrix.test_features }})
+        run: cargo test -p rszlm --lib --features ${{ matrix.test_features }} --verbose
       - name: Build workspace (incl. examples)
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.build_workspace
         run: cargo build --workspace --verbose
 
   # macOS arm64 with prebuilt libmk_api.dylib + Homebrew FFmpeg and libsrtp runtime deps.
@@ -74,7 +69,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install runtime deps (FFmpeg + libsrtp)
@@ -86,23 +81,22 @@ jobs:
 
   # Windows x86_64: build mk_api DLL + import lib directly from ZLMediaKit master
   # (upstream Windows prebuilt zip only ships MediaServer.exe without mk_api.lib),
-  # cached by ZLMediaKit HEAD SHA.
+  # cached by ZLMediaKit + ZLToolKit HEAD SHAs.
   test-windows:
     name: test / windows-latest (x64)
     runs-on: windows-latest
     timeout-minutes: 15
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install LLVM/Clang
-        uses: KyleMayes/install-llvm-action@v2
-        with:
-          version: "18"
       - name: Resolve ZLMediaKit HEAD SHA and install dir
         id: zlm
         shell: bash
         run: |
+          test -f "C:/Program Files/LLVM/bin/libclang.dll"
           SHA=$(git ls-remote https://github.com/ZLMediaKit/ZLMediaKit.git HEAD | awk '{print $1}')
           ZLTK_SHA=$(git ls-remote https://github.com/ZLMediaKit/ZLToolKit.git refs/heads/master | awk '{print $1}')
           INSTALL_DIR=$(cygpath -m "$RUNNER_TEMP/zlm-install")
@@ -112,7 +106,7 @@ jobs:
           echo "$(cygpath -w "$RUNNER_TEMP/zlm-install/bin")" >> "$GITHUB_PATH"
       - name: Cache ZLMediaKit mk_api SDK
         id: zlm-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/zlm-install
           key: zlm-mk-api-win-x64-${{ steps.zlm.outputs.sha }}-${{ steps.zlm.outputs.zltk_sha }}
