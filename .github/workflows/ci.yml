@@ -53,6 +53,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y llvm-dev libclang-dev clang ${{ matrix.extra_apt }}
       - name: Test (default features)
