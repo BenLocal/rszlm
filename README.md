@@ -32,38 +32,141 @@ ZLMediaKit rust api
 
 > 预编译产物的资源命名规则为 `zlmediakit_{branch}_{os}_{arch}_latest.{tar.gz|zip}`，其中 `os ∈ {linux, macos, windows}`、`arch ∈ {amd64, arm64}`（Windows 为 `.zip`，其余为 `.tar.gz`）。默认地址使用 GitHub 的 `releases/latest/download` 重定向，始终指向最新 release。
 
-### 编译
+### 编译与测试
+
+默认使用动态链接时，直接执行 `cargo build` 即可自动下载预编译的 ZLMediaKit 产物。如需本地源码编译，可先运行 `./build_zlm.sh`：
 
 ```shell
-./build_zlm.sh
+./build_zlm.sh   # 可选：本地克隆并编译 ZLMediaKit 到 ./ZLMediaKit/build/installer
 cargo build
+```
+
+运行测试：
+
+```shell
+cargo test -p rszlm --lib
+cargo test -p rszlm --lib --features webrtc,transcode,tokio
 ```
 
 ### features
 
-- `dynamic`和`static`编译
+- **链接方式（默认 `dynamic`）**
 
-  - `dynamic`(默认)：
+  - `dynamic`（默认）：
 
     ```toml
     rszlm = { version = "*" }
     ```
 
-  - `static`：
+  - `static`（触发从源码静态编译 ZLMediaKit）：
 
     ```toml
     rszlm = { version = "*", features = ["static"] }
     ```
 
-- `webrtc`
+- **`webrtc`**：启用 WebRTC 推拉流与信令相关绑定
 
   ```toml
   rszlm = { version = "*", features = ["webrtc"] }
   ```
 
+- **`transcode`**：启用 FFmpeg 转码封装（要求所链接的 ZLMediaKit 开启 `ENABLE_FFMPEG`，默认 `master` 预编译包除 Linux `noffmpeg` 变体外均包含 FFmpeg）
+
+  ```toml
+  rszlm = { version = "*", features = ["transcode"] }
+  ```
+
+- **`tokio`**：启用 `rszlm::async_api` 异步封装与 `rszlm::action` Actor 运行时
+
+  ```toml
+  rszlm = { version = "*", features = ["tokio"] }
+  ```
+
+## 异步与 Action 模式（`tokio` feature）
+
+开启 `tokio` feature 后提供两层异步接口，避免在 ZLMediaKit 事件回调线程中阻塞：
+
+1. **`rszlm::async_api`**
+   - 一次性回调 `Future` 封装：`get_statistic`、`spawn_on_thread`、`spawn_on_thread_delay`、`http_request`、`http_download`、`media_start_send_rtp`、`rtp_server_connect`，以及 `webrtc` feature 下的 `get_answer_sdp`、`add_room_keeper`、`del_room_keeper`、`get_proxy_player_info`。
+   - 有界非阻塞帧流：`FrameStream`，通过 `try_send` 从媒体回调中转发解码帧。
+
+2. **`rszlm::action`**
+   - 单 Actor 运行时 `ZlmRuntime` / `ZlmHandle` / `ZlmAction` / `ZlmEvent`，在运行时内部统一管理 `ProxyPlayer`、`Pusher` 与 `RtpServer` 实例生命周期。
+   - ZLMediaKit 全局事件（`ZlmEvent`）与高频日志（`LogMessage`）拆分到独立通道，均在 C 回调中通过非阻塞 `try_send` 投递。
+   - 鉴权与 HTTP 钩子携带 `Send` 的 `Owned*Invoker` 应答器，可移入 `tokio::spawn` 异步处理；若业务未显式回复即丢弃，`Drop` 时会自动回复默认拒绝或错误状态码，避免请求挂起。
+
+基本用法（完整示例见 [examples/server/src/main.rs](examples/server/src/main.rs)）：
+
+```rust,no_run
+use rszlm::action::{
+    EnvInitConfig, HookSubscriptions, ProxyConfig, RuntimeConfig, ServerConfig, StreamKey,
+    ZlmEvent, ZlmRuntime,
+};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let mut runtime = ZlmRuntime::start(RuntimeConfig {
+        env_init: Some(EnvInitConfig {
+            thread_num: Some(4),
+            ..Default::default()
+        }),
+        servers: ServerConfig {
+            http: Some((8553, false)),
+            rtsp: Some((8554, false)),
+            rtmp: Some((8555, false)),
+            ..Default::default()
+        },
+        hooks: HookSubscriptions {
+            http_request: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })?;
+
+    let handle = runtime.handle();
+    let mut events = runtime.take_events().expect("events receiver");
+
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            match event {
+                ZlmEvent::MediaNotFound { info, .. } => {
+                    let h = handle.clone();
+                    let key = StreamKey::new(info.vhost, info.app, info.stream);
+                    tokio::spawn(async move {
+                        let _ = h.start_proxy(key, "rtsp://127.0.0.1:554/live/test", ProxyConfig::default()).await;
+                    });
+                }
+                ZlmEvent::MediaNoReader(src) => {
+                    let h = handle.clone();
+                    let key = StreamKey::new(src.vhost, src.app, src.stream);
+                    tokio::spawn(async move {
+                        let _ = h.stop_proxy(key).await;
+                    });
+                }
+                ZlmEvent::HttpRequest { request, responder, .. } => {
+                    if request.url.starts_with("/test") {
+                        responder.respond_string(200, &[("Content-Type", "text/plain")], "hello world");
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    tokio::signal::ctrl_c().await?;
+    runtime.shutdown().await?;
+    Ok(())
+}
+```
+
+> 若直接使用底层 `rszlm::event::EVENTS` 回调，借用句柄（`MediaInfo`、`SockInfo`、`MediaSource`、`Parser`、`RecordInfo`）可通过 `.to_snapshot()` 生成可跨线程传递的拥有所有权快照，借用应答器（`AuthInvoker`、`PublishAuthInvoker`、`HttpResponseInvoker`、`HttpAccessPathInvoker`、`RtspAuthInvoker`、`RtspGetRealmInvoker`）可通过 `.to_owned()` 转为 `Owned*Invoker`。
+
 ### examples
 
-- [需要安装`gstreamer`相关依赖](https://gstreamer.freedesktop.org/documentation/installing/on-linux.html?gi-language=c)
+- `cargo run -p server`：基于 `tokio` feature（`ZlmRuntime` + `axum`）的流媒体按需拉流与 HTTP 代理示例
+- `cargo run -p mp4`：`Mp4ProxyPlayer` 点播代理示例
+- `cargo run -p rtp`：GB28181 RTP 收流与 PS-RTP 级联转发示例
+- `cargo run -p gst`：GStreamer 采帧推流示例（[需要安装 `gstreamer` 相关依赖](https://gstreamer.freedesktop.org/documentation/installing/on-linux.html?gi-language=c)）
 
 参考
 
