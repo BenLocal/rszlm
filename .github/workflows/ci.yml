@@ -69,16 +69,19 @@ jobs:
   test-macos:
     name: test / macos-latest (arm64)
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install runtime deps (FFmpeg + libsrtp)
+        timeout-minutes: 10
         run: brew install ffmpeg srtp
       - name: Test (default features)
+        timeout-minutes: 10
         run: cargo test -p rszlm --lib --verbose
       - name: Test (webrtc, transcode)
+        timeout-minutes: 10
         run: cargo test -p rszlm --lib --features webrtc,transcode --verbose
 
   # Windows x86_64: build mk_api DLL + import lib directly from ZLMediaKit master
