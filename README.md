@@ -7,7 +7,7 @@ ZLMediaKit rust api
 - `rszlm-sys/`：ZLMediaKit C API 的底层 FFI 与 bindgen 封装
 - `rszlm/`：核心同步与事件回调安全封装 crate
 - `rszlm-tokio-async/`：基于 Tokio 的异步封装（`async_api`）与单 Actor 运行时（`action`）
-- `examples/*`：`server`、`mp4`、`rtp`、`gst` 示例程序
+- `examples/*`：`tokio-async`、`server`、`mp4`、`rtp`、`gst` 示例程序
 
 ## 构建说明
 
@@ -171,6 +171,7 @@ async fn main() -> anyhow::Result<()> {
 
 ### examples
 
+- `cargo run -p tokio-async -- --once`：完整演示 `rszlm-tokio-async` 的 `ZlmRuntime`（HTTP/鉴权钩子、RTP 服务管理、日志隔离）与 `async_api`（`spawn_on_thread`、`http_request`、`FrameStream`）自包含示例（不加 `--once` 则监听 `8080`/`8554`/`19350` 等待 `Ctrl-C`）
 - `cargo run -p server`：基于 `rszlm-tokio-async`（`ZlmRuntime` + `axum`）的流媒体按需拉流与 HTTP 代理示例
 - `cargo run -p mp4`：`Mp4ProxyPlayer` 点播代理示例
 - `cargo run -p rtp`：GB28181 RTP 收流与 PS-RTP 级联转发示例

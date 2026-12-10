@@ -1,0 +1,9 @@
+[package]
+name = "tokio-async"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rszlm-tokio-async = { path = "../../rszlm-tokio-async" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+anyhow = "1"

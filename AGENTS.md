@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ./build_zlm.sh                 # clone + cmake-build ZLMediaKit into ./ZLMediaKit/build/installer (with WEBRTC)
 cargo build                    # build workspace default-members: rszlm-sys, rszlm, rszlm-tokio-async (uses .cargo/config.toml -> ZLM_DIR)
 cargo build -p rszlm-sys       # build just the FFI crate (regenerates bindings)
-cargo run -p server            # run an example (also: mp4, rtp, gst)
+cargo run -p server            # run an example (also: tokio-async, mp4, rtp, gst)
 ```
 
 - **bindgen requires `Clang`/libclang** to be installed (it parses `mk_mediakit.h`).
