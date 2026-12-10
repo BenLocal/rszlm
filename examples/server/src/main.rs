@@ -5,7 +5,7 @@ use axum::response::IntoResponse;
 use axum::{body::Body, routing::get, Router};
 use futures_util::StreamExt;
 use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioExecutor};
-use rszlm::action::{
+use rszlm_tokio_async::action::{
     EnvInitConfig, HookSubscriptions, ProxyConfig, RuntimeConfig, ServerConfig, StreamKey,
     ZlmEvent, ZlmHandle, ZlmRuntime,
 };

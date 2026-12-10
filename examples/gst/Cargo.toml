@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-rszlm = { path = "../.." }
+rszlm = { path = "../../rszlm" }
 gstreamer = "0.24.1"
 gstreamer-app = "0.24.0"
 anyhow = "1.0"

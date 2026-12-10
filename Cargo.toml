@@ -1,24 +1,13 @@
-workspace = { members = ["examples/*", "rszlm-sys"] }
-
-[package]
-name = "rszlm"
-version = "0.2.0"
-edition = "2021"
-authors = ["shiben. <benshi0v0@gmail.com>"]
-description = "ZLMediaKit rust api"
-repository = "https://github.com/BenLocal/rszlm"
-keywords = ["zlm", "zlmediakit", "rszlm"]
-license = "MIT"
-readme = "README.md"
-
-[dependencies]
-rszlm-sys = { path = "rszlm-sys", version = "0.1" }
-anyhow = "1"
-tokio = { version = "1", features = ["sync", "rt", "time", "macros"], optional = true }
-
-[features]
-default = []
-static = ["rszlm-sys/static"]
-webrtc = ["rszlm-sys/webrtc"]
-transcode = []
-tokio = ["dep:tokio"]
+[workspace]
+resolver = "2"
+members = [
+    "rszlm-sys",
+    "rszlm",
+    "rszlm-tokio-async",
+    "examples/*",
+]
+default-members = [
+    "rszlm-sys",
+    "rszlm",
+    "rszlm-tokio-async",
+]

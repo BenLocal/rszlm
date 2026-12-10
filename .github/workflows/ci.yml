@@ -33,19 +33,19 @@ jobs:
             os: ubuntu-22.04
             zlm_url: https://github.com/BenLocal/ZLMediaKit-Build/releases/latest/download
             extra_apt: libavcodec58 libavutil56 libswscale5 libswresample3 libavfilter7
-            test_features: webrtc,transcode,tokio
+            test_features: webrtc,transcode
             build_workspace: false
           - name: ubuntu-latest (amd64, noffmpeg)
             os: ubuntu-latest
             zlm_url: https://github.com/BenLocal/ZLMediaKit-Build/releases/latest/download/zlmediakit_master_linux_amd64_noffmpeg_latest.tar.gz
             extra_apt: libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
-            test_features: webrtc,tokio
+            test_features: webrtc
             build_workspace: true
           - name: ubuntu-24.04-arm (arm64, noffmpeg)
             os: ubuntu-24.04-arm
             zlm_url: https://github.com/BenLocal/ZLMediaKit-Build/releases/latest/download/zlmediakit_master_linux_arm64_noffmpeg_latest.tar.gz
             extra_apt: ""
-            test_features: webrtc,tokio
+            test_features: webrtc
             build_workspace: false
     env:
       ZLM_RELEASE_URL: ${{ matrix.zlm_url }}
@@ -61,6 +61,8 @@ jobs:
         run: cargo test -p rszlm --lib --verbose
       - name: Test (${{ matrix.test_features }})
         run: cargo test -p rszlm --lib --features ${{ matrix.test_features }} --verbose
+      - name: Test rszlm-tokio-async (webrtc)
+        run: cargo test -p rszlm-tokio-async --lib --features webrtc --verbose
       - name: Build workspace (incl. examples)
         if: matrix.build_workspace
         run: cargo build --workspace --verbose
@@ -80,9 +82,12 @@ jobs:
       - name: Test (default features)
         timeout-minutes: 10
         run: cargo test -p rszlm --lib --verbose
-      - name: Test (webrtc, transcode, tokio)
+      - name: Test (webrtc, transcode)
         timeout-minutes: 10
-        run: cargo test -p rszlm --lib --features webrtc,transcode,tokio --verbose
+        run: cargo test -p rszlm --lib --features webrtc,transcode --verbose
+      - name: Test rszlm-tokio-async (webrtc)
+        timeout-minutes: 10
+        run: cargo test -p rszlm-tokio-async --lib --features webrtc --verbose
 
   # Windows x86_64: build mk_api DLL + import lib directly from ZLMediaKit master
   # (upstream Windows prebuilt zip only ships MediaServer.exe without mk_api.lib),
@@ -146,7 +151,7 @@ jobs:
         env:
           ZLM_DIR: ${{ steps.zlm.outputs.install_dir }}
         run: cargo test -p rszlm --lib --verbose
-      - name: Test (tokio)
+      - name: Test (rszlm-tokio-async)
         env:
           ZLM_DIR: ${{ steps.zlm.outputs.install_dir }}
-        run: cargo test -p rszlm --lib --features tokio --verbose
+        run: cargo test -p rszlm-tokio-async --lib --verbose

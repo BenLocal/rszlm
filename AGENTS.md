@@ -2,19 +2,19 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-`rszlm` is a Rust binding for [ZLMediaKit](https://github.com/ZLMediaKit/ZLMediaKit) (a C/C++ streaming media server). It is a Cargo workspace: the `rszlm` crate (root) is the safe high-level API, `rszlm-sys` is the raw FFI/bindgen layer, and `examples/*` are runnable demos.
+`rszlm` is a Rust binding for [ZLMediaKit](https://github.com/ZLMediaKit/ZLMediaKit) (a C/C++ streaming media server). The root `Cargo.toml` is a virtual Cargo workspace: `rszlm/` is the safe high-level API crate, `rszlm-sys/` is the raw FFI/bindgen layer, `rszlm-tokio-async/` provides Tokio async wrappers (`async_api`) and the `ZlmRuntime` Actor runtime (`action`), and `examples/*` are runnable demos.
 
 ## Build & run
 
 ```bash
 ./build_zlm.sh                 # clone + cmake-build ZLMediaKit into ./ZLMediaKit/build/installer (with WEBRTC)
-cargo build                    # build the rszlm lib (uses .cargo/config.toml -> ZLM_DIR)
+cargo build                    # build workspace default-members: rszlm-sys, rszlm, rszlm-tokio-async (uses .cargo/config.toml -> ZLM_DIR)
 cargo build -p rszlm-sys       # build just the FFI crate (regenerates bindings)
 cargo run -p server            # run an example (also: mp4, rtp, gst)
 ```
 
 - **bindgen requires `Clang`/libclang** to be installed (it parses `mk_mediakit.h`).
-- Unit/integration tests live in `src/*_test.rs`; run `cargo test -p rszlm --lib` (and `cargo test -p rszlm --lib --features webrtc,transcode,tokio` to cover `webrtc_test`, `transcode_test`, and `async_test`). (`doctest = false` on `rszlm-sys`.)
+- Unit/integration tests for `rszlm` live in `rszlm/src/*_test.rs`; run `cargo test -p rszlm --lib` (and `cargo test -p rszlm --lib --features webrtc,transcode` to cover `webrtc_test` and `transcode_test`). Async runtime tests live in `rszlm-tokio-async/src/async_test.rs`; run `cargo test -p rszlm-tokio-async --lib` (and `--features webrtc`). (`doctest = false` on `rszlm-sys`.)
 - `.cargo/config.toml` sets `ZLM_RELEASE_URL` to the latest `ZLMediaKit-Build` release (`ZLM_DIR` is commented out by default, and can be uncommented to use a local `./build_zlm.sh` install). For dynamic linking the runtime must find `libmk_api.{so,dylib,dll}` (copied into `target/<profile>/deps` by `build.rs`, or found in `ZLM_DIR/bin`).
 
 ## How `rszlm-sys/build.rs` acquires ZLMediaKit (the central build concept)
@@ -40,8 +40,8 @@ The build script picks a ZLMediaKit source in strict priority order — read it 
 ## Cargo features
 
 - `static` (vs default dynamic) and `webrtc`. Defined on both `rszlm` and `rszlm-sys`; the `rszlm` features just re-export `rszlm-sys/{static,webrtc}`.
-- `transcode` (rszlm-only, no rszlm-sys counterpart): gates `src/transcode.rs`. The symbols only exist when ZLMediaKit was built with `ENABLE_FFMPEG` (no stubs otherwise) — the default `master` prebuilt downloads include FFmpeg (except Linux `*_noffmpeg` variants), so the feature is default-off and requires an FFmpeg-enabled ZLM build. `cargo build -p rszlm --features transcode` compiles the rlib without linking, so it works as a compile check regardless.
-- `tokio` (rszlm-only): enables `src/async_api.rs` (one-shot `oneshot`/channel async wrappers and `FrameStream`) and `src/action.rs` (`ZlmRuntime` / `ZlmHandle` / `ZlmAction` / `ZlmEvent` actor runtime). `examples/server` uses `features = ["tokio"]`.
+- `transcode` (rszlm-only, no rszlm-sys counterpart): gates `rszlm/src/transcode.rs`. The symbols only exist when ZLMediaKit was built with `ENABLE_FFMPEG` (no stubs otherwise) — the default `master` prebuilt downloads include FFmpeg (except Linux `*_noffmpeg` variants), so the feature is default-off and requires an FFmpeg-enabled ZLM build. `cargo build -p rszlm --features transcode` compiles the rlib without linking, so it works as a compile check regardless.
+- `rszlm-tokio-async` (separate workspace crate): re-exports `rszlm` (`pub use rszlm`), enables `async_api` (one-shot `oneshot`/channel async wrappers and `FrameStream`) and `action` (`ZlmRuntime` / `ZlmHandle` / `ZlmAction` / `ZlmEvent` actor runtime), and forwards optional `static`/`webrtc`/`transcode` features to `rszlm`. `examples/server` depends on `rszlm-tokio-async`.
 - All examples now use default (dynamic) ZLM linking — the old "examples force static+webrtc onto workspace checks" gotcha no longer applies.
 - The `gst` example additionally needs system GStreamer (`gstreamer-app-1.0.pc`, i.e. `libgstreamer-plugins-base1.0-dev`).
 

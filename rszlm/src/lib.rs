@@ -1,7 +1,3 @@
-#[cfg(feature = "tokio")]
-pub mod action;
-#[cfg(feature = "tokio")]
-pub mod async_api;
 pub mod event;
 pub mod frame;
 pub mod httpclient;
@@ -224,8 +220,6 @@ pub(crate) mod test_helpers {
     ];
 }
 
-#[cfg(all(test, feature = "tokio"))]
-mod async_test;
 #[cfg(test)]
 mod event_test;
 #[cfg(test)]

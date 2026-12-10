@@ -2,6 +2,13 @@
 
 ZLMediaKit rust api
 
+### Workspace 结构
+
+- `rszlm-sys/`：ZLMediaKit C API 的底层 FFI 与 bindgen 封装
+- `rszlm/`：核心同步与事件回调安全封装 crate
+- `rszlm-tokio-async/`：基于 Tokio 的异步封装（`async_api`）与单 Actor 运行时（`action`）
+- `examples/*`：`server`、`mp4`、`rtp`、`gst` 示例程序
+
 ## 构建说明
 
 ### 依赖
@@ -45,7 +52,8 @@ cargo build
 
 ```shell
 cargo test -p rszlm --lib
-cargo test -p rszlm --lib --features webrtc,transcode,tokio
+cargo test -p rszlm --lib --features webrtc,transcode
+cargo test -p rszlm-tokio-async --lib --features webrtc
 ```
 
 ### features
@@ -76,21 +84,21 @@ cargo test -p rszlm --lib --features webrtc,transcode,tokio
   rszlm = { version = "*", features = ["transcode"] }
   ```
 
-- **`tokio`**：启用 `rszlm::async_api` 异步封装与 `rszlm::action` Actor 运行时
+## 异步与 Action 模式（`rszlm-tokio-async`）
 
-  ```toml
-  rszlm = { version = "*", features = ["tokio"] }
-  ```
+`rszlm-tokio-async` 是 workspace 中基于 Tokio 的独立异步封装 crate，避免在 ZLMediaKit 事件回调线程中阻塞。在 `Cargo.toml` 中直接引入该 crate（支持转发 `static`、`webrtc`、`transcode` features 到 `rszlm`）：
 
-## 异步与 Action 模式（`tokio` feature）
+```toml
+rszlm-tokio-async = { version = "0.2" }
+```
 
-开启 `tokio` feature 后提供两层异步接口，避免在 ZLMediaKit 事件回调线程中阻塞：
+该 crate 提供两层异步接口：
 
-1. **`rszlm::async_api`**
+1. **`rszlm_tokio_async::async_api`**
    - 一次性回调 `Future` 封装：`get_statistic`、`spawn_on_thread`、`spawn_on_thread_delay`、`http_request`、`http_download`、`media_start_send_rtp`、`rtp_server_connect`，以及 `webrtc` feature 下的 `get_answer_sdp`、`add_room_keeper`、`del_room_keeper`、`get_proxy_player_info`。
    - 有界非阻塞帧流：`FrameStream`，通过 `try_send` 从媒体回调中转发解码帧。
 
-2. **`rszlm::action`**
+2. **`rszlm_tokio_async::action`**
    - 单 Actor 运行时 `ZlmRuntime` / `ZlmHandle` / `ZlmAction` / `ZlmEvent`，在运行时内部统一管理 `ProxyPlayer`、`Pusher` 与 `RtpServer` 实例生命周期。
    - ZLMediaKit 全局事件（`ZlmEvent`）与高频日志（`LogMessage`）拆分到独立通道，均在 C 回调中通过非阻塞 `try_send` 投递。
    - 鉴权与 HTTP 钩子携带 `Send` 的 `Owned*Invoker` 应答器，可移入 `tokio::spawn` 异步处理；若业务未显式回复即丢弃，`Drop` 时会自动回复默认拒绝或错误状态码，避免请求挂起。
@@ -98,7 +106,7 @@ cargo test -p rszlm --lib --features webrtc,transcode,tokio
 基本用法（完整示例见 [examples/server/src/main.rs](examples/server/src/main.rs)）：
 
 ```rust,no_run
-use rszlm::action::{
+use rszlm_tokio_async::action::{
     EnvInitConfig, HookSubscriptions, ProxyConfig, RuntimeConfig, ServerConfig, StreamKey,
     ZlmEvent, ZlmRuntime,
 };
@@ -163,7 +171,7 @@ async fn main() -> anyhow::Result<()> {
 
 ### examples
 
-- `cargo run -p server`：基于 `tokio` feature（`ZlmRuntime` + `axum`）的流媒体按需拉流与 HTTP 代理示例
+- `cargo run -p server`：基于 `rszlm-tokio-async`（`ZlmRuntime` + `axum`）的流媒体按需拉流与 HTTP 代理示例
 - `cargo run -p mp4`：`Mp4ProxyPlayer` 点播代理示例
 - `cargo run -p rtp`：GB28181 RTP 收流与 PS-RTP 级联转发示例
 - `cargo run -p gst`：GStreamer 采帧推流示例（[需要安装 `gstreamer` 相关依赖](https://gstreamer.freedesktop.org/documentation/installing/on-linux.html?gi-language=c)）

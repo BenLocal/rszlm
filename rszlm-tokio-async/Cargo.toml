@@ -1,0 +1,19 @@
+[package]
+name = "rszlm-tokio-async"
+version = "0.2.0"
+edition = "2021"
+authors = ["shiben. <benshi0v0@gmail.com>"]
+description = "Tokio async and action runtime for rszlm (ZLMediaKit Rust API)"
+repository = "https://github.com/BenLocal/rszlm"
+keywords = ["zlm", "zlmediakit", "rszlm", "tokio", "async"]
+license = "MIT"
+
+[dependencies]
+rszlm = { path = "../rszlm", version = "0.2" }
+tokio = { version = "1", features = ["sync", "rt", "time", "macros"] }
+
+[features]
+default = []
+static = ["rszlm/static"]
+webrtc = ["rszlm/webrtc"]
+transcode = ["rszlm/transcode"]

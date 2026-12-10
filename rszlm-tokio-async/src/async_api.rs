@@ -1,4 +1,4 @@
-//! Tokio async wrappers over ZLMediaKit callback APIs (`#[cfg(feature = "tokio")]`).
+//! Tokio async wrappers over ZLMediaKit callback APIs.
 
 use std::{
     collections::HashMap,
@@ -11,7 +11,7 @@ use std::{
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{
+use rszlm::{
     frame::Frame,
     httpclient::{HttpDownloader, HttpRequester},
     init::{self, EnvIni},
@@ -21,7 +21,7 @@ use crate::{
     thread::EventThread,
 };
 #[cfg(feature = "webrtc")]
-use crate::{player::ProxyPlayer, webrtc};
+use rszlm::{player::ProxyPlayer, webrtc};
 
 /// Error returned by one-shot async ZLMediaKit operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
