@@ -1,340 +1,184 @@
-use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::{Arc, LazyLock};
 
 use axum::response::IntoResponse;
 use axum::{body::Body, routing::get, Router};
 use futures_util::StreamExt;
 use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioExecutor};
-use once_cell::sync::{Lazy, OnceCell};
-use rszlm::{
-    event::EVENTS,
-    init::{EnvIni, EnvInitBuilder},
-    player::ProxyPlayerBuilder,
-    server::{http_server_start, rtmp_server_start, rtsp_server_start, stop_all_server},
+use rszlm::action::{
+    EnvInitConfig, HookSubscriptions, ProxyConfig, RuntimeConfig, ServerConfig, StreamKey,
+    ZlmEvent, ZlmHandle, ZlmRuntime,
 };
-use tokio::{runtime::Handle, sync::RwLock};
 use tokio_util::sync::CancellationToken;
-
-static PULL_PROXY_MESSAGE: OnceCell<tokio::sync::mpsc::Sender<ProxyMessageCmd>> = OnceCell::new();
-
-static PULL_STORE: Lazy<RwLock<HashMap<String, ProxyState>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
-
-pub(crate) async fn pull_proxy_message(msg: ProxyMessageCmd) {
-    if let Some(tx) = PULL_PROXY_MESSAGE.get() {
-        let _ = tx.send(msg).await;
-    }
-}
 
 const AXUM_PORT: u16 = 8552;
 
 type Client = hyper_util::client::legacy::Client<HttpConnector, Body>;
 
-static CLIENT: Lazy<Client> = Lazy::new(|| {
+static CLIENT: LazyLock<Client> = LazyLock::new(|| {
     hyper_util::client::legacy::Client::<(), ()>::builder(TokioExecutor::new())
         .build(HttpConnector::new())
 });
 
 #[tokio::main]
-async fn main() {
+async fn main() -> anyhow::Result<()> {
     let cancel = CancellationToken::new();
 
-    // start zlm
-    let cancel_clone = cancel.clone();
-    tokio::spawn(zlm_start(cancel_clone));
+    let axum_cancel = cancel.clone();
+    let axum_task = tokio::spawn(axum_start(AXUM_PORT, axum_cancel));
 
-    let cancel_clone = cancel.clone();
-    tokio::spawn(start(cancel_clone));
+    let mut runtime = ZlmRuntime::start(RuntimeConfig {
+        env_init: Some(EnvInitConfig {
+            thread_num: Some(20),
+            log_level: Some(0),
+            log_mask: Some(0),
+            ..Default::default()
+        }),
+        ini_options: vec![
+            ("protocol.hls_demand".into(), "1".into()),
+            ("protocol.rtsp_demand".into(), "1".into()),
+            ("protocol.rtmp_demand".into(), "1".into()),
+            ("protocol.ts_demand".into(), "1".into()),
+            ("protocol.fmp4_demand".into(), "1".into()),
+        ],
+        servers: ServerConfig {
+            http: Some((8553, false)),
+            rtsp: Some((8554, false)),
+            rtmp: Some((8555, false)),
+            ..Default::default()
+        },
+        hooks: HookSubscriptions {
+            http_request: true,
+            ..Default::default()
+        },
+        http_matcher: Some(Arc::new(|parser| {
+            let url = parser.url();
+            url.starts_with("/test") || url.starts_with("/proxy")
+        })),
+        ..Default::default()
+    })?;
 
-    let cancel_clone = cancel.clone();
-    tokio::spawn(axum_start(AXUM_PORT, cancel_clone));
+    let handle = runtime.handle();
+    let mut event_rx = runtime
+        .take_events()
+        .expect("event receiver must be available once");
 
-    tokio::signal::ctrl_c().await.unwrap();
-    cancel.cancel();
-}
-
-async fn start(cancel: CancellationToken) -> anyhow::Result<()> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<ProxyMessageCmd>(20);
-    {
-        let _ = PULL_PROXY_MESSAGE.set(tx);
-    }
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                break;
-            },
-            Some(msg) = rx.recv() => {
-                match msg {
-                    ProxyMessageCmd::Start(m) => {
-                        let cancel = CancellationToken::new();
-                        let key = format!("{}/{}", m.app, m.stream);
-                        {
-                            let mut store = PULL_STORE.write().await;
-                            if store.contains_key(&key) {
-                                continue;
-                            }
-
-                            println!("start pull: {}", key);
-                            let _ = store.insert(key, ProxyState::new(m.source, m.app, m.stream, cancel));
-                        }
-                    }
-                    ProxyMessageCmd::Stop(m) => {
-                        let mut store = PULL_STORE.write().await;
-                        let key = format!("{}/{}", m.app, m.stream);
-                        if let Some(state) = store.remove(&key) {
-                            println!("stop pull: {}", key);
-                            state.cancel.cancel();
-                        }
-                    }
-                };
-            },
-        }
-    }
-
-    Ok(())
-}
-
-pub struct ProxyState {
-    pub source: String,
-    pub cancel: CancellationToken,
-}
-
-pub enum ProxyMessageCmd {
-    Start(StartProxyMessage),
-    Stop(StopProxyMessage),
-}
-
-impl ProxyState {
-    pub fn new(source: String, app: String, stream: String, cancel: CancellationToken) -> Self {
-        let cancel_clone = cancel.clone();
-        let source_clone = source.clone();
-
-        let s = Self {
-            source: source.clone(),
-            cancel,
-        };
-
-        tokio::spawn(
-            async move { proxy_pull_worker(&source_clone, &app, &stream, cancel_clone).await },
-        );
-
-        s
-    }
-}
-
-async fn proxy_pull_worker(source: &str, app: &str, stream: &str, cancel: CancellationToken) {
-    let player = ProxyPlayerBuilder::new()
-        .vhost("__defaultVhost__")
-        .app(app)
-        .stream(stream)
-        .add_option("rtp_type", "0")
-        .build();
-    let poll_cancel = CancellationToken::new();
-    let poll_cancel_clone = poll_cancel.clone();
-    player.on_close(move |_, _, _| {
-        poll_cancel_clone.cancel();
-    });
-    player.play(&source);
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                break;
-            },
-            _ = poll_cancel.cancelled() => {
-                // todo retry
-                break;
-            }
-        }
-    }
-}
-
-impl Drop for ProxyState {
-    fn drop(&mut self) {
-        if !self.cancel.is_cancelled() {
-            self.cancel.cancel();
-        }
-    }
-}
-
-pub struct StartProxyMessage {
-    pub source: String,
-    pub app: String,
-    pub stream: String,
-}
-
-pub struct StopProxyMessage {
-    pub app: String,
-    pub stream: String,
-}
-
-async fn zlm_start(cancel: CancellationToken) -> anyhow::Result<()> {
-    let cancel_clone = cancel.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<ProxyMessageCmd>(100);
-
-    let runtime = Handle::current();
-    let _ = start_zlm_background(cancel_clone, tx, runtime);
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                break;
-            },
-            Some(msg) = rx.recv() => {
-                pull_proxy_message(msg).await;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn start_zlm_background(
-    cancel: CancellationToken,
-    tx: tokio::sync::mpsc::Sender<ProxyMessageCmd>,
-    runtime: tokio::runtime::Handle,
-) -> anyhow::Result<()> {
-    tokio::task::spawn_blocking(move || {
-        EnvInitBuilder::default()
-            .log_level(0)
-            .log_mask(0)
-            .thread_num(20)
-            .build();
-        {
-            let ini = EnvIni::global().lock().unwrap();
-            ini.set_option_int("protocol.hls_demand", 1);
-            ini.set_option_int("protocol.rtsp_demand", 1);
-            ini.set_option_int("protocol.rtmp_demand", 1);
-            ini.set_option_int("protocol.ts_demand", 1);
-            ini.set_option_int("protocol.fmp4_demand", 1);
-
-            println!("ini: {}", ini.dump());
-        }
-
-        http_server_start(8553, false);
-        rtsp_server_start(8554, false);
-        rtmp_server_start(8555, false);
-        {
-            let mut events = EVENTS.write().unwrap();
-            let tx_clone = tx.clone();
-            events.on_media_not_found(move |msg| {
-                let app = msg.url_info.app();
-                let stream = msg.url_info.stream();
-
-                if app == "live" && stream == "test" {
-                    let _ = tx_clone.blocking_send(ProxyMessageCmd::Start(StartProxyMessage {
-                        source: "mp4".to_string(),
-                        app,
-                        stream,
-                    }));
-                } else {
-                    let _ = tx_clone.blocking_send(ProxyMessageCmd::Start(StartProxyMessage {
-                        source: "rtsp://192.168.0.14:554/t01/1".to_string(),
-                        app,
-                        stream,
-                    }));
+    let event_cancel = cancel.clone();
+    let event_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = event_cancel.cancelled() => break,
+                maybe_event = event_rx.recv() => {
+                    let Some(event) = maybe_event else { break };
+                    handle_event(event, &handle);
                 }
+            }
+        }
+    });
 
-                false
+    tokio::signal::ctrl_c().await?;
+    cancel.cancel();
+    let _ = event_task.await;
+    let _ = axum_task.await;
+    runtime.shutdown().await?;
+    println!("zlm server stopped");
+    Ok(())
+}
+
+fn handle_event(event: ZlmEvent, handle: &ZlmHandle) {
+    match event {
+        ZlmEvent::MediaNotFound { info, .. } => {
+            let handle = handle.clone();
+            let source = if info.app == "live" && info.stream == "test" {
+                "mp4".to_string()
+            } else {
+                "rtsp://192.168.0.14:554/t01/1".to_string()
+            };
+            let key = StreamKey::new(info.vhost, info.app, info.stream);
+            tokio::spawn(async move {
+                let config = ProxyConfig {
+                    options: vec![("rtp_type".into(), "0".into())],
+                    ..Default::default()
+                };
+                if let Err(err) = handle.start_proxy(key.clone(), source, config).await {
+                    eprintln!("start_proxy({key}) skipped/failed: {err}");
+                }
             });
-
-            let tx_clone = tx.clone();
-            events.on_media_no_reader(move |msg| {
-                println!(
-                    "MediaNoReader: app: {}, stream: {}",
-                    msg.sender.app(),
-                    msg.sender.stream()
-                );
-                let _ = tx_clone.blocking_send(ProxyMessageCmd::Stop(StopProxyMessage {
-                    app: msg.sender.app(),
-                    stream: msg.sender.stream(),
-                }));
+        }
+        ZlmEvent::MediaNoReader(src) => {
+            println!("MediaNoReader: app: {}, stream: {}", src.app, src.stream);
+            let handle = handle.clone();
+            let key = StreamKey::new(src.vhost, src.app, src.stream);
+            tokio::spawn(async move {
+                let _ = handle.stop_proxy(key).await;
             });
-
-            events.on_http_request(move |msg| {
-                let url = msg.parser.url();
-
-                if url.starts_with("/test") {
-                    let headers = vec!["Content-Type".to_string(), "text/plain".to_string()];
-                    let body = "hello world";
-                    msg.invoker.invoke(200, headers, body);
-                    return true;
-                } else if url.starts_with("/proxy") {
-                    let path = &url["/proxy".len()..];
-                    let query = msg.parser.query_str();
-                    let path_query = if query.is_empty() {
+        }
+        ZlmEvent::HttpRequest {
+            request, responder, ..
+        } => {
+            if request.url.starts_with("/test") {
+                responder.respond_string(200, &[("Content-Type", "text/plain")], "hello world");
+                return;
+            }
+            if request.url.starts_with("/proxy") {
+                tokio::spawn(async move {
+                    let path = &request.url["/proxy".len()..];
+                    let path_query = if request.query_str.is_empty() {
                         path.to_owned()
                     } else {
-                        format!("{}?{}", path, query)
+                        format!("{path}?{}", request.query_str)
                     };
-
-                    let uri = format!("http://127.0.0.1:{}{}", AXUM_PORT, path_query);
-                    let headers = msg.parser.headers();
-                    println!("uri: {}", uri);
-                    println!("headers: {:?}", headers);
-                    if let Ok(mut req) = hyper::Request::builder()
-                        .method(msg.parser.method().as_str())
+                    let uri = format!("http://127.0.0.1:{AXUM_PORT}{path_query}");
+                    let Ok(mut req) = hyper::Request::builder()
+                        .method(request.method.as_str())
                         .uri(uri)
-                        .body(Body::from(msg.parser.body()))
-                    {
-                        if !headers.is_empty() {
-                            for (k, v) in headers {
-                                req.headers_mut().insert(
-                                    hyper::http::HeaderName::from_str(&k).unwrap(),
-                                    hyper::http::HeaderValue::from_str(&v).unwrap(),
-                                );
-                            }
+                        .body(Body::from(request.body))
+                    else {
+                        responder.respond_string(
+                            400,
+                            &[("Content-Type", "text/plain")],
+                            "bad request",
+                        );
+                        return;
+                    };
+                    for (k, v) in request.headers {
+                        if let (Ok(name), Ok(val)) = (
+                            hyper::http::HeaderName::from_str(&k),
+                            hyper::http::HeaderValue::from_str(&v),
+                        ) {
+                            req.headers_mut().insert(name, val);
                         }
-
-                        let resp = runtime.block_on(async move {
-                            CLIENT
-                                .request(req)
-                                .await
-                                .map_err(|_| hyper::StatusCode::BAD_REQUEST)
-                                .into_response()
-                        });
-                        let status = resp.status();
-                        let header = resp
-                            .headers()
-                            .iter()
-                            .map(|(k, v)| vec![k.to_string(), v.to_str().unwrap().to_string()])
-                            .flatten()
-                            .collect::<Vec<_>>();
-                        let body = resp.into_body();
-                        let body_str = runtime
-                            .block_on(async move {
-                                let mut b = body.into_data_stream();
-                                let mut data = String::new();
-                                while let Some(chunk) = b.next().await {
-                                    data.push_str(&String::from_utf8_lossy(&chunk?));
-                                }
-                                anyhow::Ok(data)
-                            })
-                            .unwrap();
-
-                        msg.invoker
-                            .invoke(status.as_u16() as i32, header, &body_str);
-                        return true;
                     }
-                }
-                false
-            });
-        }
 
-        loop {
-            if cancel.is_cancelled() {
-                break;
+                    let resp = CLIENT
+                        .request(req)
+                        .await
+                        .map_err(|_| hyper::StatusCode::BAD_REQUEST)
+                        .into_response();
+                    let status = resp.status().as_u16() as i32;
+                    let headers: Vec<(String, String)> = resp
+                        .headers()
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            v.to_str().ok().map(|val| (k.to_string(), val.to_string()))
+                        })
+                        .collect();
+                    let header_refs: Vec<(&str, &str)> = headers
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+
+                    let mut body_stream = resp.into_body().into_data_stream();
+                    let mut body_bytes = Vec::new();
+                    while let Some(Ok(chunk)) = body_stream.next().await {
+                        body_bytes.extend_from_slice(&chunk);
+                    }
+                    responder.respond_bytes(status, &header_refs, &body_bytes);
+                });
             }
-
-            std::thread::sleep(std::time::Duration::from_millis(1000));
         }
-
-        stop_all_server();
-        println!("zlm server stopped");
-    });
-
-    Ok(())
+        _ => {}
+    }
 }
 
 async fn axum_start(port: u16, cancel: CancellationToken) -> anyhow::Result<()> {
@@ -346,11 +190,8 @@ async fn axum_start(port: u16, cancel: CancellationToken) -> anyhow::Result<()> 
     println!("listening on {}", listener.local_addr()?);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    println!("cancel");
-                },
-            }
+            cancel.cancelled().await;
+            println!("cancel");
         })
         .await
         .map_err(|e| e.into())

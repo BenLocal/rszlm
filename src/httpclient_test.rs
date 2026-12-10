@@ -50,7 +50,7 @@ fn http_requester_local_get() {
     let (port, srv) = spawn_single_http_server(BODY);
     let url = format!("http://127.0.0.1:{port}/test");
 
-    let requester = HttpRequester::new();
+    let mut requester = HttpRequester::new();
     requester.set_method("GET");
     requester.set_headers(&[("X-Req", "1")]);
     requester.add_header("X-Extra", "2", true);

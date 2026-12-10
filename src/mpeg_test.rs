@@ -19,7 +19,7 @@ fn ps_muxer_and_ps_decoder_roundtrip() {
     let stream_events_cb = Arc::clone(&stream_events);
     let decoded_frames_cb = Arc::clone(&decoded_frames);
 
-    let decoder = PsDecoder::with_stream_callback(
+    let mut decoder = PsDecoder::with_stream_callback(
         move |_stream, _codec_id, _ext, _finish| {
             stream_events_cb.fetch_add(1, Ordering::SeqCst);
         },
@@ -44,7 +44,7 @@ fn ps_muxer_and_ps_decoder_roundtrip() {
         })),
     );
 
-    let muxer = MpegMuxer::new(true, move |data, _ts, key_pos| {
+    let mut muxer = MpegMuxer::new(true, move |data, _ts, key_pos| {
         ps_chunks_cb.lock().unwrap().push((data.to_vec(), key_pos));
     });
     muxer.init_track(&track);
@@ -89,7 +89,7 @@ fn ts_muxer_emits_ts_packets() {
         })),
     );
 
-    let muxer = MpegMuxer::new(false, move |data, _ts, _key_pos| {
+    let mut muxer = MpegMuxer::new(false, move |data, _ts, _key_pos| {
         ts_bytes_cb.lock().unwrap().extend_from_slice(data);
     });
     muxer.init_track(&track);

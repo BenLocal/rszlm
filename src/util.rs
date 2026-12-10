@@ -33,10 +33,11 @@ pub fn hex_dump(data: &[u8]) -> String {
     if data.is_empty() {
         return String::new();
     }
+    let len = i32::try_from(data.len()).expect("hex_dump slice exceeds i32::MAX");
     unsafe {
         c_str_to_string_and_free(mk_util_hex_dump(
             data.as_ptr() as *const ::std::os::raw::c_void,
-            data.len() as i32,
+            len,
         ))
     }
 }

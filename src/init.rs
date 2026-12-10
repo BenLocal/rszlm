@@ -1,30 +1,44 @@
-use std::sync::Mutex;
+use std::{
+    ffi::CString,
+    sync::{LazyLock, Mutex},
+};
 
-use once_cell::sync::Lazy;
 use rszlm_sys::*;
 
 use crate::{const_ptr_to_string, const_str_to_ptr};
 
-pub struct EnvInitBuilder(mk_config);
+pub struct EnvInitBuilder {
+    config: mk_config,
+    log_file_path: Option<CString>,
+    ini: Option<CString>,
+    ssl: Option<CString>,
+    ssl_pwd: Option<CString>,
+}
 
 impl EnvInitBuilder {
     pub fn new() -> Self {
-        Self(mk_config {
-            thread_num: 0,
-            log_level: 0,
-            log_mask: LOG_CONSOLE as i32,
-            log_file_path: std::ptr::null(),
-            log_file_days: 0,
-            ini_is_path: 0,
-            ini: std::ptr::null(),
-            ssl_is_path: 0,
-            ssl: std::ptr::null(),
-            ssl_pwd: std::ptr::null(),
-        })
+        Self {
+            config: mk_config {
+                thread_num: 0,
+                log_level: 0,
+                log_mask: LOG_CONSOLE as i32,
+                log_file_path: std::ptr::null(),
+                log_file_days: 0,
+                ini_is_path: 0,
+                ini: std::ptr::null(),
+                ssl_is_path: 0,
+                ssl: std::ptr::null(),
+                ssl_pwd: std::ptr::null(),
+            },
+            log_file_path: None,
+            ini: None,
+            ssl: None,
+            ssl_pwd: None,
+        }
     }
 
     pub fn thread_num(mut self, thread_num: i32) -> Self {
-        self.0.thread_num = thread_num;
+        self.config.thread_num = thread_num;
         self
     }
 
@@ -37,7 +51,7 @@ impl EnvInitBuilder {
     /// - 4: Error
     ///
     pub fn log_level(mut self, log_level: i32) -> Self {
-        self.0.log_level = log_level;
+        self.config.log_level = log_level;
         self
     }
 
@@ -50,7 +64,7 @@ impl EnvInitBuilder {
     /// Example: combine all three with `1 | 2 | 4`.
     ///
     pub fn log_mask(mut self, log_mask: i32) -> Self {
-        self.0.log_mask = log_mask;
+        self.config.log_mask = log_mask;
         self
     }
 
@@ -58,8 +72,7 @@ impl EnvInitBuilder {
     /// Defaults to NULL (file logging disabled).
     ///
     pub fn log_file_path(mut self, log_file_path: &str) -> Self {
-        let log_file_path = const_str_to_ptr!(log_file_path);
-        self.0.log_file_path = log_file_path.into_raw();
+        self.log_file_path = Some(const_str_to_ptr!(log_file_path));
         self
     }
 
@@ -67,47 +80,53 @@ impl EnvInitBuilder {
     /// Defaults to 0 (file logging disabled).
     ///
     pub fn log_file_days(mut self, log_file_days: i32) -> Self {
-        self.0.log_file_days = log_file_days;
+        self.config.log_file_days = log_file_days;
         self
     }
 
     pub fn ini_is_path(mut self, ini_is_path: i32) -> Self {
-        self.0.ini_is_path = ini_is_path;
+        self.config.ini_is_path = ini_is_path;
         self
     }
 
     pub fn ini(mut self, ini_txt: &str) -> Self {
-        let ini_txt = const_str_to_ptr!(ini_txt);
-        self.0.ini = ini_txt.into_raw();
+        self.ini = Some(const_str_to_ptr!(ini_txt));
         self
     }
 
     pub fn ini_by_file(mut self, path: &str) -> Self {
-        let path = const_str_to_ptr!(path);
-        self.0.ini = path.into_raw();
-        self.0.ini_is_path = 1;
+        self.ini = Some(const_str_to_ptr!(path));
+        self.config.ini_is_path = 1;
         self
     }
 
     pub fn ssl_is_path(mut self, ssl_is_path: i32) -> Self {
-        self.0.ssl_is_path = ssl_is_path;
+        self.config.ssl_is_path = ssl_is_path;
         self
     }
 
     pub fn ssl(mut self, ssl: &str) -> Self {
-        let ssl = const_str_to_ptr!(ssl);
-        self.0.ssl = ssl.into_raw();
+        self.ssl = Some(const_str_to_ptr!(ssl));
         self
     }
 
     pub fn ssl_pwd(mut self, ssl_pwd: &str) -> Self {
-        let ssl_pwd = const_str_to_ptr!(ssl_pwd);
-        self.0.ssl_pwd = ssl_pwd.into_raw();
+        self.ssl_pwd = Some(const_str_to_ptr!(ssl_pwd));
         self
     }
 
-    pub fn build(self) {
-        unsafe { mk_env_init(&self.0 as *const mk_config) }
+    pub fn build(mut self) {
+        self.config.log_file_path = self
+            .log_file_path
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.as_ptr());
+        self.config.ini = self.ini.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        self.config.ssl = self.ssl.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        self.config.ssl_pwd = self
+            .ssl_pwd
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.as_ptr());
+        unsafe { mk_env_init(&self.config as *const mk_config) }
     }
 }
 
@@ -117,7 +136,7 @@ impl Default for EnvInitBuilder {
     }
 }
 
-static EVN_INI: Lazy<Mutex<EnvIni>> = Lazy::new(|| {
+static EVN_INI: LazyLock<Mutex<EnvIni>> = LazyLock::new(|| {
     Mutex::new(EnvIni {
         inner: unsafe { mk_ini_default() },
         owned: false,
@@ -187,6 +206,12 @@ impl EnvIni {
     }
 }
 
+impl Default for EnvIni {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Sets a global configuration option (equivalent to updating the global ini).
 pub fn set_global_option(key: &str, val: &str) {
     let key = const_str_to_ptr!(key);
@@ -211,7 +236,7 @@ crate::free_boxed_cb!(free_statistic_cb, OnStatisticCallbackFn);
 
 extern "C" fn on_get_statistic(user_data: *mut ::std::os::raw::c_void, ini: mk_ini) {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnStatisticCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnStatisticCallbackFn = &mut *(user_data as *mut OnStatisticCallbackFn);
         cb(crate::c_str_to_string_and_free(mk_ini_dump_string(ini)));
     });
 }

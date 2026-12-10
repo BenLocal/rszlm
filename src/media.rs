@@ -478,7 +478,8 @@ pub(crate) extern "C" fn on_send_rtp_result(
     msg: *const ::std::os::raw::c_char,
 ) {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnSendRtpResultCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnSendRtpResultCallbackFn =
+            &mut *(user_data as *mut OnSendRtpResultCallbackFn);
         cb(local_port, err, const_ptr_to_string!(msg));
     });
 }
@@ -488,7 +489,7 @@ crate::free_boxed_cb!(free_media_close_cb, OnMediaCloseCallbackFn);
 
 extern "C" fn on_media_close(user_data: *mut ::std::os::raw::c_void) {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnMediaCloseCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnMediaCloseCallbackFn = &mut *(user_data as *mut OnMediaCloseCallbackFn);
         cb();
     });
 }
@@ -501,7 +502,7 @@ extern "C" fn on_media_seek(
     stamp_ms: u32,
 ) -> ::std::os::raw::c_int {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnMediaSeekCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnMediaSeekCallbackFn = &mut *(user_data as *mut OnMediaSeekCallbackFn);
         cb(stamp_ms) as ::std::os::raw::c_int
     })
 }
@@ -514,7 +515,7 @@ extern "C" fn on_media_pause(
     pause: ::std::os::raw::c_int,
 ) -> ::std::os::raw::c_int {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnMediaPauseCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnMediaPauseCallbackFn = &mut *(user_data as *mut OnMediaPauseCallbackFn);
         cb(pause != 0) as ::std::os::raw::c_int
     })
 }
@@ -527,7 +528,7 @@ extern "C" fn on_media_speed(
     speed: f32,
 ) -> ::std::os::raw::c_int {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnMediaSpeedCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnMediaSpeedCallbackFn = &mut *(user_data as *mut OnMediaSpeedCallbackFn);
         cb(speed) as ::std::os::raw::c_int
     })
 }

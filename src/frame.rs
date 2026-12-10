@@ -74,6 +74,11 @@ impl Frame {
         unsafe { mk_frame_codec_id(self.0) }
     }
 
+    /// Returns the mapped [`CodecId`] if known.
+    pub fn codec(&self) -> Option<CodecId> {
+        CodecId::try_from(self.codec_id()).ok()
+    }
+
     pub fn codec_name(&self) -> String {
         unsafe { const_ptr_to_string!(mk_frame_codec_name(self.0)) }
     }
@@ -167,7 +172,7 @@ extern "C" fn on_frame_merger_out(
     have_key_frame: ::std::os::raw::c_int,
 ) {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnFrameMergerCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnFrameMergerCallbackFn = &mut *(user_data as *mut OnFrameMergerCallbackFn);
         // C passes the address of a stack-allocated shared_ptr only valid during the callback; retain a ref.
         cb(dts, pts, Buffer::from_raw_ref(buffer), have_key_frame != 0);
     });
@@ -201,7 +206,7 @@ impl FrameMerger {
     }
 
     /// Feeds one frame; synchronously invokes the callback when a merged unit is ready.
-    pub fn input(&self, frame: &Frame) {
+    pub fn input(&mut self, frame: &Frame) {
         unsafe {
             mk_frame_merger_input(
                 self.ctx,
@@ -213,12 +218,12 @@ impl FrameMerger {
     }
 
     /// Flushes any buffered frames using the callback supplied to `input`.
-    pub fn flush(&self) {
+    pub fn flush(&mut self) {
         unsafe { mk_frame_merger_flush(self.ctx) }
     }
 
     /// Clears buffered frames without emitting output.
-    pub fn clear(&self) {
+    pub fn clear(&mut self) {
         unsafe { mk_frame_merger_clear(self.ctx) }
     }
 }
@@ -274,7 +279,7 @@ impl H264Splitter {
         })
     }
 
-    pub fn input(&self, data: &[u8]) {
+    pub fn input(&mut self, data: &[u8]) {
         if data.is_empty() {
             return;
         }

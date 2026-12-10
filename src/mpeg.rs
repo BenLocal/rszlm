@@ -22,7 +22,8 @@ extern "C" fn on_mpeg_muxer_frame(
         if frame.is_null() || size == 0 {
             return;
         }
-        let cb: &mut OnMpegMuxerFrameCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnMpegMuxerFrameCallbackFn =
+            &mut *(user_data as *mut OnMpegMuxerFrameCallbackFn);
         let data = std::slice::from_raw_parts(frame as *const u8, size);
         cb(data, timestamp, key_pos != 0);
     });
@@ -56,17 +57,17 @@ impl MpegMuxer {
     }
 
     /// Adds an audio or video track (call before [`init_complete`](MpegMuxer::init_complete)).
-    pub fn init_track(&self, track: &Track) {
+    pub fn init_track(&mut self, track: &Track) {
         unsafe { mk_mpeg_muxer_init_track(self.ctx, track.inner() as *mut ::std::os::raw::c_void) }
     }
 
     /// Signals that all tracks have been added.
-    pub fn init_complete(&self) {
+    pub fn init_complete(&mut self) {
         unsafe { mk_mpeg_muxer_init_complete(self.ctx) }
     }
 
     /// Feeds one frame to be muxed.
-    pub fn input_frame(&self, frame: &Frame) -> bool {
+    pub fn input_frame(&mut self, frame: &Frame) -> bool {
         unsafe { mk_mpeg_muxer_input_frame(self.ctx, frame.as_c_ptr()) == 1 }
     }
 }
@@ -187,7 +188,7 @@ impl PsDecoder {
     }
 
     /// Feeds raw MPEG-PS bytes into the decoder; callbacks fire synchronously as frames are parsed.
-    pub fn input(&self, data: &[u8]) {
+    pub fn input(&mut self, data: &[u8]) {
         if data.is_empty() {
             return;
         }

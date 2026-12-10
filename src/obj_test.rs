@@ -123,4 +123,28 @@ fn codec_id_into_i32() {
     let codes: Vec<i32> = all.into_iter().map(Into::into).collect();
     assert_eq!(codes.len(), 11);
     assert_eq!(codes[0], 0);
+    for (codec, raw) in all.into_iter().zip(codes) {
+        assert_eq!(CodecId::try_from(raw), Ok(codec));
+    }
+    assert_eq!(CodecId::try_from(9999), Err(9999));
+
+    let track = Track::new(CodecId::H264, None);
+    assert_eq!(track.codec(), Some(CodecId::H264));
+    let frame = Frame::new(CodecId::H264, 0, 0, H264_SPS);
+    assert_eq!(frame.codec(), Some(CodecId::H264));
+}
+
+#[test]
+fn async_boundary_send_assertions() {
+    fn assert_send<T: Send>() {}
+    assert_send::<crate::pusher::Pusher>();
+    assert_send::<crate::server::RtpServer>();
+    assert_send::<crate::recorder::FlvRecorder>();
+    assert_send::<crate::httpclient::HttpRequester>();
+    assert_send::<crate::obj::OwnedAuthInvoker>();
+    assert_send::<crate::obj::OwnedHttpAccessPathInvoker>();
+    assert_send::<crate::event::OwnedHttpResponseInvoker>();
+    assert_send::<crate::event::OwnedPublishAuthInvoker>();
+    assert_send::<crate::event::OwnedRtspAuthInvoker>();
+    assert_send::<crate::event::OwnedRtspGetRealmInvoker>();
 }

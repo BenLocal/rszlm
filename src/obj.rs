@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashMap,
     marker::PhantomData,
     os::raw::c_char,
@@ -16,10 +17,27 @@ use crate::{
     },
 };
 
-#[derive(Debug)]
-pub struct SockInfo(mk_sock_info);
+/// Owned snapshot of [`SockInfo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SockInfoSnapshot {
+    pub peer_ip: String,
+    pub peer_port: u16,
+    pub local_ip: String,
+    pub local_port: u16,
+}
 
-impl SockInfo {
+#[derive(Debug)]
+pub struct SockInfo<'a>(mk_sock_info, PhantomData<&'a ()>);
+
+impl<'a> SockInfo<'a> {
+    /// Wraps a borrowed `mk_sock_info` pointer valid for lifetime `'a`.
+    ///
+    /// # Safety
+    /// `ptr` must remain valid for the entire lifetime `'a`.
+    pub(crate) unsafe fn from_raw(ptr: mk_sock_info) -> Self {
+        Self(ptr, PhantomData)
+    }
+
     pub fn peer_ip(&self) -> String {
         // `buf` must be a named local so it outlives the C call; using
         // `[0; 64].as_mut_ptr()` directly would dangle (the array temporary is
@@ -42,18 +60,41 @@ impl SockInfo {
     pub fn local_port(&self) -> u16 {
         unsafe { mk_sock_info_local_port(self.0) }
     }
-}
 
-impl From<mk_sock_info> for SockInfo {
-    fn from(sender: mk_sock_info) -> Self {
-        Self(sender)
+    pub fn to_snapshot(&self) -> SockInfoSnapshot {
+        SockInfoSnapshot {
+            peer_ip: self.peer_ip(),
+            peer_port: self.peer_port(),
+            local_ip: self.local_ip(),
+            local_port: self.local_port(),
+        }
     }
 }
 
-#[derive(Debug)]
-pub struct MediaInfo(mk_media_info);
+/// Owned snapshot of [`MediaInfo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaInfoSnapshot {
+    pub params: String,
+    pub schema: String,
+    pub vhost: String,
+    pub app: String,
+    pub stream: String,
+    pub host: String,
+    pub port: u16,
+}
 
-impl MediaInfo {
+#[derive(Debug)]
+pub struct MediaInfo<'a>(mk_media_info, PhantomData<&'a ()>);
+
+impl<'a> MediaInfo<'a> {
+    /// Wraps a borrowed `mk_media_info` pointer valid for lifetime `'a`.
+    ///
+    /// # Safety
+    /// `ptr` must remain valid for the entire lifetime `'a`.
+    pub(crate) unsafe fn from_raw(ptr: mk_media_info) -> Self {
+        Self(ptr, PhantomData)
+    }
+
     pub fn params(&self) -> String {
         unsafe { const_ptr_to_string!(mk_media_info_get_params(self.0)) }
     }
@@ -81,12 +122,36 @@ impl MediaInfo {
     pub fn port(&self) -> u16 {
         unsafe { mk_media_info_get_port(self.0) }
     }
+
+    pub fn to_snapshot(&self) -> MediaInfoSnapshot {
+        MediaInfoSnapshot {
+            params: self.params(),
+            schema: self.schema(),
+            vhost: self.vhost(),
+            app: self.app(),
+            stream: self.stream(),
+            host: self.host(),
+            port: self.port(),
+        }
+    }
 }
 
-impl From<mk_media_info> for MediaInfo {
-    fn from(value: mk_media_info) -> Self {
-        Self(value)
-    }
+/// Owned snapshot of [`MediaSource`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaSourceSnapshot {
+    pub schema: String,
+    pub vhost: String,
+    pub app: String,
+    pub stream: String,
+    pub reader_count: i32,
+    pub total_reader_count: i32,
+    pub track_count: i32,
+    pub origin_type: i32,
+    pub origin_type_str: String,
+    pub origin_url: String,
+    pub create_stamp: u64,
+    pub alive_second: u64,
+    pub bytes_speed: i32,
 }
 
 #[derive(Debug)]
@@ -137,10 +202,7 @@ impl<'a> MediaSource<'a> {
     }
 
     pub fn close(&self, force: bool) -> bool {
-        match unsafe { mk_media_source_close(self.0, force as i32) } {
-            1 => true,
-            _ => false,
-        }
+        matches!(unsafe { mk_media_source_close(self.0, force as i32) }, 1)
     }
 
     /// Starts sending this source as PS-RTP to `dst_url:dst_port` (GB28181 cascade forwarding of a registered stream).
@@ -214,7 +276,11 @@ impl<'a> MediaSource<'a> {
     }
 
     pub fn origin_type_str(&self) -> String {
-        unsafe { const_ptr_to_string!(mk_media_source_get_origin_type_str(self.0)) }
+        unsafe {
+            crate::c_str_to_string_and_free(
+                mk_media_source_get_origin_type_str(self.0) as *mut c_char
+            )
+        }
     }
 
     pub fn origin_url(&self) -> String {
@@ -347,6 +413,53 @@ impl<'a> MediaSource<'a> {
         }
     }
 
+    /// Captures an owned snapshot of all metadata on this live `MediaSource`.
+    ///
+    /// Do NOT call this during [`MediaChangedMessage::UnRegist`](crate::event::MediaChangedMessage::UnRegist):
+    /// ZLMediaKit emits unregister from `~MediaSource()` after the derived C++ subclass has
+    /// already been destroyed, so virtual methods (`reader_count`, `track_count`, `bytes_speed`,
+    /// etc.) would hit `__cxa_pure_virtual`. Use [`to_unregist_snapshot`](MediaSource::to_unregist_snapshot) instead.
+    pub fn to_snapshot(&self) -> MediaSourceSnapshot {
+        MediaSourceSnapshot {
+            schema: self.schema(),
+            vhost: self.vhost(),
+            app: self.app(),
+            stream: self.stream(),
+            reader_count: self.reader_count(),
+            total_reader_count: self.total_reader_count(),
+            track_count: self.track_count(),
+            origin_type: self.origin_type(),
+            origin_type_str: self.origin_type_str(),
+            origin_url: self.origin_url(),
+            create_stamp: self.create_stamp(),
+            alive_second: self.alive_second(),
+            bytes_speed: self.bytes_speed(),
+        }
+    }
+
+    /// Captures an owned snapshot containing only non-virtual base-class fields safe to read
+    /// during [`MediaChangedMessage::UnRegist`](crate::event::MediaChangedMessage::UnRegist).
+    ///
+    /// Derived/virtual fields (`reader_count`, `total_reader_count`, `track_count`,
+    /// `origin_type`, `origin_type_str`, `origin_url`, `bytes_speed`) are zeroed/emptied.
+    pub fn to_unregist_snapshot(&self) -> MediaSourceSnapshot {
+        MediaSourceSnapshot {
+            schema: self.schema(),
+            vhost: self.vhost(),
+            app: self.app(),
+            stream: self.stream(),
+            reader_count: 0,
+            total_reader_count: 0,
+            track_count: 0,
+            origin_type: 0,
+            origin_type_str: String::new(),
+            origin_url: String::new(),
+            create_stamp: self.create_stamp(),
+            alive_second: self.alive_second(),
+            bytes_speed: 0,
+        }
+    }
+
     pub(crate) fn inner(&self) -> mk_media_source {
         self.0
     }
@@ -383,6 +496,11 @@ impl Track {
 
     pub fn get_codec_id(&self) -> i32 {
         unsafe { mk_track_codec_id(self.0) }
+    }
+
+    /// Returns the mapped [`CodecId`] if known.
+    pub fn codec(&self) -> Option<CodecId> {
+        CodecId::try_from(self.get_codec_id()).ok()
     }
 
     pub fn get_codec_name(&self) -> String {
@@ -522,7 +640,8 @@ crate::free_boxed_cb!(free_track_frame_out_cb, OnTrackFrameOutCallbackFn);
 
 extern "C" fn on_track_frame_out(user_data: *mut ::std::os::raw::c_void, frame: mk_frame) {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnTrackFrameOutCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnTrackFrameOutCallbackFn =
+            &mut *(user_data as *mut OnTrackFrameOutCallbackFn);
         // Callback parameter is borrowed: retain a ref for the closure; `Frame::drop` releases it.
         cb(Frame::from_raw_ref(frame));
     });
@@ -548,11 +667,15 @@ pub struct AudioCodecArgs {
 }
 
 #[derive(Debug)]
-pub struct AuthInvoker(mk_auth_invoker, bool);
+pub struct AuthInvoker<'a>(mk_auth_invoker, bool, PhantomData<&'a ()>);
 
-impl AuthInvoker {
+impl<'a> AuthInvoker<'a> {
+    pub(crate) unsafe fn from_raw(inner: mk_auth_invoker) -> Self {
+        Self(inner, false, PhantomData)
+    }
+
     pub fn new(inner: mk_auth_invoker) -> Self {
-        Self(inner, false)
+        Self(inner, false, PhantomData)
     }
 
     pub fn allow(&self) {
@@ -560,18 +683,31 @@ impl AuthInvoker {
     }
 
     pub fn deny(&self, error: &str) {
-        let error = const_str_to_ptr!(error);
+        let msg = if error.is_empty() {
+            "auth denied"
+        } else {
+            error
+        };
+        let error = const_str_to_ptr!(msg);
         unsafe { mk_auth_invoker_do(self.0, error.as_ptr()) }
     }
-}
 
-impl Clone for AuthInvoker {
-    fn clone(&self) -> Self {
-        Self(unsafe { mk_auth_invoker_clone(self.0) }, true)
+    /// Clones this invoker onto the heap so an async task can respond after the callback returns.
+    pub fn to_owned(&self) -> OwnedAuthInvoker {
+        OwnedAuthInvoker {
+            inner: unsafe { mk_auth_invoker_clone(self.0) },
+            responded: false,
+        }
     }
 }
 
-impl Drop for AuthInvoker {
+impl Clone for AuthInvoker<'_> {
+    fn clone(&self) -> Self {
+        Self(unsafe { mk_auth_invoker_clone(self.0) }, true, PhantomData)
+    }
+}
+
+impl Drop for AuthInvoker<'_> {
     fn drop(&mut self) {
         unsafe {
             if self.1 {
@@ -581,17 +717,66 @@ impl Drop for AuthInvoker {
     }
 }
 
-impl From<mk_auth_invoker> for AuthInvoker {
-    fn from(value: mk_auth_invoker) -> Self {
-        Self(value, false)
+/// Owned, [`Send`] handle to an [`AuthInvoker`] that automatically denies on drop if unresponded.
+#[derive(Debug)]
+pub struct OwnedAuthInvoker {
+    inner: mk_auth_invoker,
+    responded: bool,
+}
+
+impl OwnedAuthInvoker {
+    pub fn allow(mut self) {
+        if !self.inner.is_null() {
+            unsafe { mk_auth_invoker_do(self.inner, ptr::null()) }
+        }
+        self.responded = true;
+    }
+
+    pub fn deny(mut self, error: &str) {
+        if !self.inner.is_null() {
+            let msg = if error.is_empty() {
+                "auth denied"
+            } else {
+                error
+            };
+            let error = const_str_to_ptr!(msg);
+            unsafe { mk_auth_invoker_do(self.inner, error.as_ptr()) }
+        }
+        self.responded = true;
+    }
+
+    pub fn finish(self, result: Result<(), &str>) {
+        match result {
+            Ok(()) => self.allow(),
+            Err(err) => self.deny(err),
+        }
     }
 }
 
+impl Drop for OwnedAuthInvoker {
+    fn drop(&mut self) {
+        if !self.inner.is_null() {
+            unsafe {
+                if !self.responded {
+                    mk_auth_invoker_do(self.inner, c"auth handler dropped".as_ptr());
+                }
+                mk_auth_invoker_clone_release(self.inner);
+            }
+        }
+    }
+}
+
+unsafe impl Send for OwnedAuthInvoker {}
+
 /// HTTP file-access authentication responder (used by the `on_http_access` event).
 #[derive(Debug)]
-pub struct HttpAccessPathInvoker(mk_http_access_path_invoker, bool);
+pub struct HttpAccessPathInvoker<'a>(mk_http_access_path_invoker, bool, PhantomData<&'a ()>);
 
-impl HttpAccessPathInvoker {
+impl<'a> HttpAccessPathInvoker<'a> {
+    pub(crate) unsafe fn from_raw(value: mk_http_access_path_invoker) -> Self {
+        Self(value, false, PhantomData)
+    }
+
     /// Allows access: `access_path` is the permitted root directory (empty string uses default)
     /// and `cookie_life_second` is the auth cookie lifetime in seconds.
     pub fn allow(&self, access_path: &str, cookie_life_second: i32) {
@@ -608,7 +793,12 @@ impl HttpAccessPathInvoker {
 
     /// Denies access with `err_msg`; requests bearing the same cookie skip re-auth for `cookie_life_second`.
     pub fn deny(&self, err_msg: &str, cookie_life_second: i32) {
-        let err_msg = const_str_to_ptr!(err_msg);
+        let msg = if err_msg.is_empty() {
+            "access denied"
+        } else {
+            err_msg
+        };
+        let err_msg = const_str_to_ptr!(msg);
         unsafe {
             mk_http_access_path_invoker_do(
                 self.0,
@@ -618,15 +808,27 @@ impl HttpAccessPathInvoker {
             )
         }
     }
-}
 
-impl Clone for HttpAccessPathInvoker {
-    fn clone(&self) -> Self {
-        Self(unsafe { mk_http_access_path_invoker_clone(self.0) }, true)
+    /// Clones this invoker onto the heap so an async task can respond after the callback returns.
+    pub fn to_owned(&self) -> OwnedHttpAccessPathInvoker {
+        OwnedHttpAccessPathInvoker {
+            inner: unsafe { mk_http_access_path_invoker_clone(self.0) },
+            responded: false,
+        }
     }
 }
 
-impl Drop for HttpAccessPathInvoker {
+impl Clone for HttpAccessPathInvoker<'_> {
+    fn clone(&self) -> Self {
+        Self(
+            unsafe { mk_http_access_path_invoker_clone(self.0) },
+            true,
+            PhantomData,
+        )
+    }
+}
+
+impl Drop for HttpAccessPathInvoker<'_> {
     fn drop(&mut self) {
         unsafe {
             if self.1 {
@@ -636,9 +838,84 @@ impl Drop for HttpAccessPathInvoker {
     }
 }
 
-impl From<mk_http_access_path_invoker> for HttpAccessPathInvoker {
-    fn from(value: mk_http_access_path_invoker) -> Self {
-        Self(value, false)
+/// Owned, [`Send`] handle to an [`HttpAccessPathInvoker`] that automatically denies on drop if unresponded.
+#[derive(Debug)]
+pub struct OwnedHttpAccessPathInvoker {
+    inner: mk_http_access_path_invoker,
+    responded: bool,
+}
+
+impl OwnedHttpAccessPathInvoker {
+    pub fn allow(mut self, access_path: &str, cookie_life_second: i32) {
+        if !self.inner.is_null() {
+            let access_path = const_str_to_ptr!(access_path);
+            unsafe {
+                mk_http_access_path_invoker_do(
+                    self.inner,
+                    ptr::null(),
+                    access_path.as_ptr(),
+                    cookie_life_second,
+                )
+            }
+        }
+        self.responded = true;
+    }
+
+    pub fn deny(mut self, err_msg: &str, cookie_life_second: i32) {
+        if !self.inner.is_null() {
+            let msg = if err_msg.is_empty() {
+                "access denied"
+            } else {
+                err_msg
+            };
+            let err_msg = const_str_to_ptr!(msg);
+            unsafe {
+                mk_http_access_path_invoker_do(
+                    self.inner,
+                    err_msg.as_ptr(),
+                    ptr::null(),
+                    cookie_life_second,
+                )
+            }
+        }
+        self.responded = true;
+    }
+}
+
+impl Drop for OwnedHttpAccessPathInvoker {
+    fn drop(&mut self) {
+        if !self.inner.is_null() {
+            unsafe {
+                if !self.responded {
+                    mk_http_access_path_invoker_do(
+                        self.inner,
+                        c"access handler dropped".as_ptr(),
+                        ptr::null(),
+                        0,
+                    );
+                }
+                mk_http_access_path_invoker_clone_release(self.inner);
+            }
+        }
+    }
+}
+
+unsafe impl Send for OwnedHttpAccessPathInvoker {}
+
+/// Owned snapshot of an HTTP request parsed by [`Parser`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpRequestSnapshot {
+    pub method: String,
+    pub url: String,
+    pub query_str: String,
+    pub protocol: String,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+impl HttpRequestSnapshot {
+    pub fn body_text(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.body)
     }
 }
 
@@ -688,6 +965,29 @@ impl<'a> Parser<'a> {
         unsafe { const_ptr_to_string!(mk_parser_get_content(self.0, null_mut() as *mut _)) }
     }
 
+    pub fn body_bytes(&self) -> Vec<u8> {
+        let mut len = 0usize;
+        unsafe {
+            let ptr = mk_parser_get_content(self.0, &mut len);
+            if ptr.is_null() || len == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(ptr as *const u8, len).to_vec()
+            }
+        }
+    }
+
+    pub fn to_snapshot(&self) -> HttpRequestSnapshot {
+        HttpRequestSnapshot {
+            method: self.method(),
+            url: self.url(),
+            query_str: self.query_str(),
+            protocol: self.protocol(),
+            headers: self.headers(),
+            body: self.body_bytes(),
+        }
+    }
+
     pub fn headers(&self) -> HashMap<String, String> {
         extern "C" fn on_header(
             user_data: *mut ::std::os::raw::c_void,
@@ -712,6 +1012,7 @@ impl<'a> Parser<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CodecId {
     // 0
     H264,
@@ -743,9 +1044,9 @@ pub enum CodecId {
 ///     error LNK2019: unresolved external symbol MKCodecH264
 ///     error LNK2019: unresolved external symbol MKCodecH265
 #[cfg(target_env = "msvc")]
-impl Into<i32> for CodecId {
-    fn into(self) -> i32 {
-        match self {
+impl From<CodecId> for i32 {
+    fn from(codec: CodecId) -> Self {
+        match codec {
             CodecId::H264 => 0,
             CodecId::H265 => 1,
             CodecId::AAC => 2,
@@ -762,9 +1063,9 @@ impl Into<i32> for CodecId {
 }
 
 #[cfg(not(target_env = "msvc"))]
-impl Into<i32> for CodecId {
-    fn into(self) -> i32 {
-        match self {
+impl From<CodecId> for i32 {
+    fn from(codec: CodecId) -> Self {
+        match codec {
             CodecId::H264 => unsafe { MKCodecH264 },
             CodecId::H265 => unsafe { MKCodecH265 },
             CodecId::VP8 => unsafe { MKCodecVP8 },
@@ -780,16 +1081,56 @@ impl Into<i32> for CodecId {
     }
 }
 
-#[derive(Debug)]
-pub struct RecordInfo(mk_record_info);
+impl TryFrom<i32> for CodecId {
+    type Error = i32;
 
-impl From<mk_record_info> for RecordInfo {
-    fn from(value: mk_record_info) -> Self {
-        RecordInfo(value)
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        const ALL: [CodecId; 11] = [
+            CodecId::H264,
+            CodecId::H265,
+            CodecId::AAC,
+            CodecId::G711A,
+            CodecId::G711U,
+            CodecId::Opus,
+            CodecId::L16,
+            CodecId::VP8,
+            CodecId::VP9,
+            CodecId::AV1,
+            CodecId::JPEG,
+        ];
+        ALL.into_iter()
+            .find(|&c| i32::from(c) == value)
+            .ok_or(value)
     }
 }
 
-impl RecordInfo {
+/// Owned snapshot of [`RecordInfo`].
+#[derive(Debug, Clone)]
+pub struct RecordInfoSnapshot {
+    pub start_time: u64,
+    pub duration: f32,
+    pub file_size: usize,
+    pub file_name: String,
+    pub file_path: String,
+    pub folder: String,
+    pub app: String,
+    pub stream: String,
+    pub vhost: String,
+    pub url: String,
+}
+
+#[derive(Debug)]
+pub struct RecordInfo<'a>(mk_record_info, PhantomData<&'a ()>);
+
+impl<'a> RecordInfo<'a> {
+    /// Wraps a borrowed `mk_record_info` pointer valid for lifetime `'a`.
+    ///
+    /// # Safety
+    /// `ptr` must remain valid for the entire lifetime `'a`.
+    pub(crate) unsafe fn from_raw(ptr: mk_record_info) -> Self {
+        Self(ptr, PhantomData)
+    }
+
     pub fn start_time(&self) -> u64 {
         unsafe { mk_record_info_get_start_time(self.0) }
     }
@@ -829,17 +1170,34 @@ impl RecordInfo {
     pub fn url(&self) -> String {
         unsafe { const_ptr_to_string!(mk_record_info_get_url(self.0)) }
     }
-}
 
-pub struct RtcTransport(mk_rtc_transport);
-
-impl From<mk_rtc_transport> for RtcTransport {
-    fn from(value: mk_rtc_transport) -> Self {
-        RtcTransport(value)
+    pub fn to_snapshot(&self) -> RecordInfoSnapshot {
+        RecordInfoSnapshot {
+            start_time: self.start_time(),
+            duration: self.duration(),
+            file_size: self.file_size(),
+            file_name: self.file_name(),
+            file_path: self.file_path(),
+            folder: self.folder(),
+            app: self.app(),
+            stream: self.stream(),
+            vhost: self.vhost(),
+            url: self.url(),
+        }
     }
 }
 
-impl RtcTransport {
+pub struct RtcTransport<'a>(mk_rtc_transport, PhantomData<&'a ()>);
+
+impl<'a> RtcTransport<'a> {
+    /// Wraps a borrowed `mk_rtc_transport` pointer valid for lifetime `'a`.
+    ///
+    /// # Safety
+    /// `ptr` must remain valid for the entire lifetime `'a`.
+    pub(crate) unsafe fn from_raw(ptr: mk_rtc_transport) -> Self {
+        Self(ptr, PhantomData)
+    }
+
     pub fn send_datachannel(&self, data: &[u8], sid: u16, ppid: u32) {
         unsafe {
             mk_rtc_send_datachannel(

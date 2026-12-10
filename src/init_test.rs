@@ -44,7 +44,7 @@ fn env_ini_crud_load_and_dump() {
     assert_eq!(ini.get_option("nul.key"), "val");
     {
         let mut global = EnvIni::global().lock().unwrap();
-        let saved = std::mem::replace(&mut *global, EnvIni::new());
+        let saved = std::mem::take(&mut *global);
         let restored = std::mem::replace(&mut *global, saved);
         drop(restored);
     }
@@ -78,4 +78,18 @@ fn get_statistic_returns_dump() {
         .recv_timeout(Duration::from_secs(5))
         .expect("timed out waiting for get_statistic callback");
     assert!(!dump.is_empty());
+}
+
+#[test]
+fn env_init_builder_owns_cstrings_cleanly() {
+    let builder = crate::init::EnvInitBuilder::new()
+        .thread_num(2)
+        .log_level(2)
+        .log_mask(1)
+        .log_file_path("/tmp/rszlm_unused_log_dir")
+        .log_file_days(1)
+        .ini("[general]\nmediaServerId=rszlm\n")
+        .ssl("/tmp/unused.pem")
+        .ssl_pwd("secret");
+    drop(builder);
 }

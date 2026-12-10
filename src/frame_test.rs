@@ -45,7 +45,7 @@ fn frame_merger_merges_and_flushes() {
 
     let outputs = Arc::new(Mutex::new(Vec::<(u64, usize, bool)>::new()));
     let outputs_cb = Arc::clone(&outputs);
-    let merger = FrameMerger::new(FrameMergerType::H264Prefix, move |dts, _pts, buf, key| {
+    let mut merger = FrameMerger::new(FrameMergerType::H264Prefix, move |dts, _pts, buf, key| {
         outputs_cb.lock().unwrap().push((dts, buf.len(), key));
     });
 
@@ -74,7 +74,7 @@ fn h264_splitter_splits_nalus() {
     let count_cb = Arc::clone(&count);
     let saw_idr_cb = Arc::clone(&saw_idr);
 
-    let splitter = H264Splitter::new(
+    let mut splitter = H264Splitter::new(
         Box::new(move |nalu| {
             count_cb.fetch_add(1, Ordering::SeqCst);
             if nalu.len() >= 5 && (nalu[4] & 0x1f) == 5 {
