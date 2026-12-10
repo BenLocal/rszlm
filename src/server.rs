@@ -2,34 +2,24 @@ use rszlm_sys::*;
 
 use crate::{box_to_mut_void_ptr, const_ptr_to_string, const_str_to_ptr};
 
-pub fn http_server_start(port: u16, ssl: bool) {
-    unsafe {
-        mk_http_server_start(port, ssl as i32);
-    }
+pub fn http_server_start(port: u16, ssl: bool) -> u16 {
+    unsafe { mk_http_server_start(port, ssl as i32) }
 }
 
-pub fn rtsp_server_start(port: u16, ssl: bool) {
-    unsafe {
-        mk_rtsp_server_start(port, ssl as i32);
-    }
+pub fn rtsp_server_start(port: u16, ssl: bool) -> u16 {
+    unsafe { mk_rtsp_server_start(port, ssl as i32) }
 }
 
-pub fn rtmp_server_start(port: u16, ssl: bool) {
-    unsafe {
-        mk_rtmp_server_start(port, ssl as i32);
-    }
+pub fn rtmp_server_start(port: u16, ssl: bool) -> u16 {
+    unsafe { mk_rtmp_server_start(port, ssl as i32) }
 }
 
-pub fn rtp_server_start(port: u16) {
-    unsafe {
-        mk_rtp_server_start(port);
-    }
+pub fn rtp_server_start(port: u16) -> u16 {
+    unsafe { mk_rtp_server_start(port) }
 }
 
-pub fn srt_server_start(port: u16) {
-    unsafe {
-        mk_srt_server_start(port);
-    }
+pub fn srt_server_start(port: u16) -> u16 {
+    unsafe { mk_srt_server_start(port) }
 }
 
 /// Starts the debug telnet shell server. Returns `0` on failure, or the bound port.
@@ -191,7 +181,8 @@ crate::free_boxed_cb!(free_on_detach_cb, OnRtpServerDetachCallbackFn);
 
 extern "C" fn on_rtp_server_detach(user_data: *mut ::std::os::raw::c_void) {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnRtpServerDetachCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnRtpServerDetachCallbackFn =
+            &mut *(user_data as *mut OnRtpServerDetachCallbackFn);
         cb();
     });
 }
@@ -207,7 +198,8 @@ extern "C" fn on_rtp_server_connected(
     sys_err: ::std::os::raw::c_int,
 ) {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnRtpServerConnectedCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnRtpServerConnectedCallbackFn =
+            &mut *(user_data as *mut OnRtpServerConnectedCallbackFn);
         cb(err, const_ptr_to_string!(what), sys_err);
     });
 }
@@ -217,6 +209,9 @@ impl Drop for RtpServer {
         unsafe { mk_rtp_server_release(self.0) }
     }
 }
+
+unsafe impl Send for RtpServer {}
+unsafe impl Sync for RtpServer {}
 
 /// RTP ingest session info returned by [`rtp_get_info`].
 #[derive(Debug, Clone)]

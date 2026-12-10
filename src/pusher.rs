@@ -71,7 +71,10 @@ impl Drop for Pusher {
     }
 }
 
-#[derive(Debug, Default)]
+unsafe impl Send for Pusher {}
+unsafe impl Sync for Pusher {}
+
+#[derive(Debug)]
 pub struct PusherBuilder {
     schema: String,
     vhost: String,
@@ -79,9 +82,20 @@ pub struct PusherBuilder {
     stream: String,
 }
 
+impl Default for PusherBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PusherBuilder {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            schema: String::new(),
+            vhost: crate::DEFAULT_VHOST.to_string(),
+            app: String::new(),
+            stream: String::new(),
+        }
     }
 
     pub fn vhost(mut self, vhost: &str) -> Self {
@@ -132,7 +146,7 @@ extern "C" fn on_push_event(
     err_msg: *const ::std::os::raw::c_char,
 ) {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnEventCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnEventCallbackFn = &mut *(user_data as *mut OnEventCallbackFn);
         cb(err_code, const_ptr_to_string!(err_msg));
     });
 }

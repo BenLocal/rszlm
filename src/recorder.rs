@@ -52,11 +52,19 @@ impl FlvRecorder {
     }
 }
 
+impl Default for FlvRecorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Drop for FlvRecorder {
     fn drop(&mut self) {
         unsafe { mk_flv_recorder_release(self.0) }
     }
 }
+
+unsafe impl Send for FlvRecorder {}
 
 pub struct Recorder;
 
@@ -94,7 +102,7 @@ impl Recorder {
                 app.as_ptr(),
                 stream.as_ptr(),
                 file_path.as_ptr(),
-                max_seconds as usize,
+                max_seconds,
             )
         }
     }

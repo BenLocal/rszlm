@@ -2,10 +2,8 @@ use rszlm_sys::*;
 
 use crate::{box_to_mut_void_ptr, const_ptr_to_string, const_str_to_ptr, player::ProxyPlayer};
 
-pub fn rtc_server_start(port: u16) {
-    unsafe {
-        mk_rtc_server_start(port);
-    }
+pub fn rtc_server_start(port: u16) -> u16 {
+    unsafe { mk_rtc_server_start(port) }
 }
 
 /// Starts the WebRTC signaling server (WebSocket). Returns `0` on failure, or the bound port.
@@ -169,9 +167,9 @@ pub fn list_rooms() -> Vec<String> {
 // fires asynchronously on the transport thread (`getTransportInfo`), so callbacks are
 // paired via a global FIFO. Under concurrent calls, responses may arrive out of order
 // (a C API limitation); intended for diagnostics, so serialize calls if ordering matters.
-static PROXY_INFO_QUEUE: once_cell::sync::Lazy<
+static PROXY_INFO_QUEUE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::VecDeque<ProxyPlayerInfoCallbackFn>>,
-> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
 
 type ProxyPlayerInfoCallbackFn = Box<dyn FnOnce(Result<String, String>) + Send + 'static>;
 
@@ -180,7 +178,10 @@ extern "C" fn on_proxy_player_info(
     err: *const ::std::os::raw::c_char,
 ) {
     crate::ffi_guard(|| unsafe {
-        let cb = PROXY_INFO_QUEUE.lock().unwrap().pop_front();
+        let cb = PROXY_INFO_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
         if let Some(cb) = cb {
             // Note: C passes either `strdup`'d strings or static literals with no way to
             // distinguish them, so we copy without freeing (minor upstream-inherent leak).
@@ -200,6 +201,9 @@ pub fn get_proxy_player_info<T>(player: &ProxyPlayer, cb: T)
 where
     T: FnOnce(Result<String, String>) + Send + 'static,
 {
-    PROXY_INFO_QUEUE.lock().unwrap().push_back(Box::new(cb));
+    PROXY_INFO_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(Box::new(cb));
     unsafe { mk_webrtc_get_proxy_player_info(player.inner(), Some(on_proxy_player_info)) }
 }

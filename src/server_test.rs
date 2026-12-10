@@ -68,3 +68,13 @@ fn rtp_server_udp_new() {
     let server = RtpServer::new(0, RtpServerTcpMode::Disabled, "test_rtp_udp_stream");
     assert!(server.bind_port() > 0);
 }
+
+#[test]
+fn http_server_start_returns_bound_port() {
+    init_zlm();
+    let _guard = crate::test_helpers::EVENT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let port = crate::server::http_server_start(0, false);
+    assert!(port > 0);
+}

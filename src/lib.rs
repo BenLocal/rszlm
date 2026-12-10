@@ -1,3 +1,7 @@
+#[cfg(feature = "tokio")]
+pub mod action;
+#[cfg(feature = "tokio")]
+pub mod async_api;
 pub mod event;
 pub mod frame;
 pub mod httpclient;
@@ -137,8 +141,9 @@ pub const DEFAULT_VHOST: &str = "__defaultVhost__";
 
 #[cfg(test)]
 pub(crate) mod test_helpers {
-    use std::sync::{Once, OnceLock};
+    use std::sync::{Mutex, Once, OnceLock};
 
+    pub(crate) static EVENT_LOCK: Mutex<()> = Mutex::new(());
     const TEST_THREAD_NUM: usize = 2;
 
     static INIT: Once = Once::new();
@@ -219,6 +224,8 @@ pub(crate) mod test_helpers {
     ];
 }
 
+#[cfg(all(test, feature = "tokio"))]
+mod async_test;
 #[cfg(test)]
 mod event_test;
 #[cfg(test)]

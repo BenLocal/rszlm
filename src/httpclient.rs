@@ -100,18 +100,18 @@ impl HttpRequester {
     }
 
     /// Resets request/response state so this requester can be reused.
-    pub fn clear(&self) {
+    pub fn clear(&mut self) {
         unsafe { mk_http_requester_clear(self.0) }
     }
 
     /// Sets the HTTP method (e.g. `"GET"`, `"POST"`).
-    pub fn set_method(&self, method: &str) {
+    pub fn set_method(&mut self, method: &str) {
         let method = const_str_to_ptr!(method);
         unsafe { mk_http_requester_set_method(self.0, method.as_ptr()) }
     }
 
     /// Replaces request headers with the given `(key, value)` pairs.
-    pub fn set_headers(&self, headers: &[(&str, &str)]) {
+    pub fn set_headers(&mut self, headers: &[(&str, &str)]) {
         let mut cstrs = Vec::with_capacity(headers.len() * 2);
         for (k, v) in headers {
             cstrs.push(const_str_to_ptr!(*k));
@@ -124,7 +124,7 @@ impl HttpRequester {
     }
 
     /// Adds a single request header; if `force` is true, overwrites any existing value for `key`.
-    pub fn add_header(&self, key: &str, value: &str, force: bool) {
+    pub fn add_header(&mut self, key: &str, value: &str, force: bool) {
         let key = const_str_to_ptr!(key);
         let value = const_str_to_ptr!(value);
         unsafe {
@@ -133,7 +133,7 @@ impl HttpRequester {
     }
 
     /// Sets the HTTP request body.
-    pub fn set_body(&self, body: &HttpBody) {
+    pub fn set_body(&mut self, body: &HttpBody) {
         unsafe { mk_http_requester_set_body(self.0, body.inner()) }
     }
 
@@ -171,7 +171,7 @@ impl HttpRequester {
 
     /// Registers the completion callback `(code, err_msg)`, where `code == 0` means
     /// a complete HTTP response was received.
-    pub fn on_complete<F>(&self, cb: F)
+    pub fn on_complete<F>(&mut self, cb: F)
     where
         F: FnMut(i32, String) + Send + Sync + 'static,
     {
@@ -187,7 +187,7 @@ impl HttpRequester {
     }
 
     /// Starts the HTTP/HTTPS request to `url` with `timeout_second` (> 0).
-    pub fn start(&self, url: &str, timeout_second: f32) {
+    pub fn start(&mut self, url: &str, timeout_second: f32) {
         assert!(timeout_second > 0.0, "timeout_second must be positive");
         let url = const_str_to_ptr!(url);
         unsafe { mk_http_requester_start(self.0, url.as_ptr(), timeout_second) }
@@ -207,4 +207,3 @@ impl Drop for HttpRequester {
 }
 
 unsafe impl Send for HttpRequester {}
-unsafe impl Sync for HttpRequester {}

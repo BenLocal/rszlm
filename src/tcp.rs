@@ -5,10 +5,9 @@ use std::{
     collections::HashMap,
     marker::PhantomData,
     os::raw::{c_char, c_int},
-    sync::{Arc, RwLock},
+    sync::{Arc, LazyLock, RwLock},
 };
 
-use once_cell::sync::Lazy;
 use rszlm_sys::*;
 
 use crate::{
@@ -39,14 +38,17 @@ impl From<TcpType> for mk_tcp_type {
 
 type AnyUserData = Arc<dyn Any + Send + Sync>;
 
-static USER_DATA_MAP: Lazy<RwLock<HashMap<usize, AnyUserData>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
+static USER_DATA_MAP: LazyLock<RwLock<HashMap<usize, AnyUserData>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 extern "C" fn free_user_data_tombstone(user_data: *mut ::std::os::raw::c_void) {
     crate::ffi_guard(|| {
         if !user_data.is_null() {
             let key = unsafe { *Box::from_raw(user_data as *mut usize) };
-            USER_DATA_MAP.write().unwrap().remove(&key);
+            USER_DATA_MAP
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
         }
     });
 }
@@ -56,13 +58,17 @@ fn store_user_data<T: Send + Sync + 'static>(
     data: T,
     ensure_tombstone: impl FnOnce(*mut ::std::os::raw::c_void),
 ) {
-    let mut map = USER_DATA_MAP.write().unwrap();
+    let mut map = USER_DATA_MAP.write().unwrap_or_else(|e| e.into_inner());
     map.insert(key, Arc::new(data));
     ensure_tombstone(Box::into_raw(Box::new(key)) as *mut ::std::os::raw::c_void);
 }
 
 fn read_user_data<T: 'static, R>(key: usize, f: impl FnOnce(&T) -> R) -> Option<R> {
-    let entry = USER_DATA_MAP.read().unwrap().get(&key).cloned()?;
+    let entry = USER_DATA_MAP
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()?;
     entry.downcast_ref::<T>().map(f)
 }
 
@@ -74,8 +80,8 @@ pub struct TcpSession<'a>(mk_tcp_session, PhantomData<&'a ()>);
 
 impl<'a> TcpSession<'a> {
     /// Returns socket address information for this session.
-    pub fn sock_info(&self) -> SockInfo {
-        unsafe { SockInfo::from(mk_tcp_session_get_sock_info(self.0)) }
+    pub fn sock_info(&self) -> SockInfo<'a> {
+        unsafe { SockInfo::from_raw(mk_tcp_session_get_sock_info(self.0)) }
     }
 
     /// Returns the event thread that owns this session.
@@ -169,8 +175,8 @@ pub fn tcp_server_start(port: u16, tcp_type: TcpType) -> u16 {
 }
 
 /// Global hub for custom TCP server session callbacks (`mk_tcp_server_events_listen`).
-pub static TCP_SERVER_EVENTS: Lazy<RwLock<TcpServerEvents>> =
-    Lazy::new(|| RwLock::new(TcpServerEvents::default()));
+pub static TCP_SERVER_EVENTS: LazyLock<RwLock<TcpServerEvents>> =
+    LazyLock::new(|| RwLock::new(TcpServerEvents::default()));
 
 type TcpServerSessionCb = Arc<dyn for<'a> Fn(u16, TcpSession<'a>) + Send + Sync>;
 type TcpServerDataCb = Arc<dyn for<'a> Fn(u16, TcpSession<'a>, Buffer) + Send + Sync>;
@@ -224,7 +230,11 @@ impl TcpServerEvents {
 
 extern "C" fn on_tcp_session_create(server_port: u16, session: mk_tcp_session) {
     crate::ffi_guard(|| {
-        let cb = TCP_SERVER_EVENTS.read().unwrap().on_create.clone();
+        let cb = TCP_SERVER_EVENTS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_create
+            .clone();
         if let Some(cb) = cb {
             cb(server_port, TcpSession(session, PhantomData));
         }
@@ -233,7 +243,11 @@ extern "C" fn on_tcp_session_create(server_port: u16, session: mk_tcp_session) {
 
 extern "C" fn on_tcp_session_data(server_port: u16, session: mk_tcp_session, buffer: mk_buffer) {
     crate::ffi_guard(|| {
-        let cb = TCP_SERVER_EVENTS.read().unwrap().on_data.clone();
+        let cb = TCP_SERVER_EVENTS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_data
+            .clone();
         if let Some(cb) = cb {
             // ZLMediaKit passes a stack-allocated shared_ptr address; retain a reference.
             let buf = unsafe { Buffer::from_raw_ref(buffer) };
@@ -244,7 +258,11 @@ extern "C" fn on_tcp_session_data(server_port: u16, session: mk_tcp_session, buf
 
 extern "C" fn on_tcp_session_manager(server_port: u16, session: mk_tcp_session) {
     crate::ffi_guard(|| {
-        let cb = TCP_SERVER_EVENTS.read().unwrap().on_manager.clone();
+        let cb = TCP_SERVER_EVENTS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_manager
+            .clone();
         if let Some(cb) = cb {
             cb(server_port, TcpSession(session, PhantomData));
         }
@@ -258,7 +276,11 @@ extern "C" fn on_tcp_session_disconnect(
     msg: *const c_char,
 ) {
     crate::ffi_guard(|| {
-        let cb = TCP_SERVER_EVENTS.read().unwrap().on_disconnect.clone();
+        let cb = TCP_SERVER_EVENTS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_disconnect
+            .clone();
         if let Some(cb) = cb {
             let msg = unsafe { const_ptr_to_string!(msg) };
             cb(server_port, TcpSession(session, PhantomData), code, msg);
@@ -272,8 +294,8 @@ pub struct TcpClientHandle<'a>(mk_tcp_client, PhantomData<&'a ()>);
 
 impl<'a> TcpClientHandle<'a> {
     /// Returns socket address information for this client.
-    pub fn sock_info(&self) -> SockInfo {
-        unsafe { SockInfo::from(mk_tcp_client_get_sock_info(self.0)) }
+    pub fn sock_info(&self) -> SockInfo<'a> {
+        unsafe { SockInfo::from_raw(mk_tcp_client_get_sock_info(self.0)) }
     }
 
     /// Returns the event thread that owns this client.
@@ -352,14 +374,14 @@ struct TcpClientCallbacks {
     on_manager: Option<TcpClientManagerCb>,
 }
 
-static TCP_CLIENT_CALLBACKS: Lazy<RwLock<HashMap<usize, Arc<TcpClientCallbacks>>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
+static TCP_CLIENT_CALLBACKS: LazyLock<RwLock<HashMap<usize, Arc<TcpClientCallbacks>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 extern "C" fn on_tcp_client_connect(client: mk_tcp_client, code: c_int, msg: *const c_char) {
     crate::ffi_guard(|| {
         let cb = TCP_CLIENT_CALLBACKS
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&(client as usize))
             .and_then(|c| c.on_connect.clone());
         if let Some(cb) = cb {
@@ -373,7 +395,7 @@ extern "C" fn on_tcp_client_disconnect(client: mk_tcp_client, code: c_int, msg: 
     crate::ffi_guard(|| {
         let cb = TCP_CLIENT_CALLBACKS
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&(client as usize))
             .and_then(|c| c.on_disconnect.clone());
         if let Some(cb) = cb {
@@ -387,7 +409,7 @@ extern "C" fn on_tcp_client_data(client: mk_tcp_client, buffer: mk_buffer) {
     crate::ffi_guard(|| {
         let cb = TCP_CLIENT_CALLBACKS
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&(client as usize))
             .and_then(|c| c.on_data.clone());
         if let Some(cb) = cb {
@@ -402,7 +424,7 @@ extern "C" fn on_tcp_client_manager(client: mk_tcp_client) {
     crate::ffi_guard(|| {
         let cb = TCP_CLIENT_CALLBACKS
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&(client as usize))
             .and_then(|c| c.on_manager.clone());
         if let Some(cb) = cb {
@@ -501,8 +523,8 @@ impl TcpClient {
     }
 
     /// Returns socket address information for this client.
-    pub fn sock_info(&self) -> SockInfo {
-        self.handle().sock_info()
+    pub fn sock_info(&self) -> SockInfo<'_> {
+        unsafe { SockInfo::from_raw(mk_tcp_client_get_sock_info(self.0)) }
     }
 
     /// Returns the event thread that owns this client.
@@ -551,7 +573,7 @@ impl Drop for TcpClient {
         unsafe { mk_tcp_client_release(self.0) }
         TCP_CLIENT_CALLBACKS
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .remove(&(self.0 as usize));
     }
 }

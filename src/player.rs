@@ -83,7 +83,6 @@ impl Drop for ProxyPlayer {
 unsafe impl Sync for ProxyPlayer {}
 unsafe impl Send for ProxyPlayer {}
 
-#[derive(Default)]
 pub struct ProxyPlayerBuilder {
     vhost: String,
     app: String,
@@ -95,9 +94,24 @@ pub struct ProxyPlayerBuilder {
     options: HashMap<String, String>,
 }
 
+impl Default for ProxyPlayerBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProxyPlayerBuilder {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            vhost: crate::DEFAULT_VHOST.to_string(),
+            app: String::new(),
+            stream: String::new(),
+            hls_enabled: false,
+            mp4_enabled: false,
+            retry_count: None,
+            ini: None,
+            options: HashMap::new(),
+        }
     }
 
     pub fn vhost(mut self, vhost: &str) -> Self {
@@ -212,7 +226,7 @@ extern "C" fn proxy_player_on_close(
     sys_err: ::std::os::raw::c_int,
 ) {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnCloseCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnCloseCallbackFn = &mut *(user_data as *mut OnCloseCallbackFn);
         cb(err, const_ptr_to_string!(what), sys_err);
     });
 }
@@ -340,7 +354,7 @@ extern "C" fn on_player_event(
     track_count: ::std::os::raw::c_int,
 ) {
     crate::ffi_guard(|| unsafe {
-        let cb: &mut OnPlayerEventCallbackFn = std::mem::transmute(user_data);
+        let cb: &mut OnPlayerEventCallbackFn = &mut *(user_data as *mut OnPlayerEventCallbackFn);
         let mut list = Vec::new();
         if !tracks.is_null() {
             for i in 0..track_count.max(0) as usize {
@@ -358,6 +372,7 @@ extern "C" fn on_player_event(
 pub struct Mp4ProxyPlayer;
 
 impl Mp4ProxyPlayer {
+    #[allow(clippy::new_ret_no_self)]
     pub fn new(
         vhost: &str,
         app: &str,
