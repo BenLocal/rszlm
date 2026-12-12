@@ -19,8 +19,8 @@ use std::{
 };
 
 use tokio::{
-    sync::{mpsc, oneshot},
-    task::JoinHandle,
+    sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
+    task::{JoinHandle, JoinSet},
 };
 
 use rszlm::{
@@ -48,10 +48,22 @@ use crate::async_api::{self, AsyncError};
 
 static RUNTIME_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-struct ActiveRuntimeGuard;
+struct ActiveRuntimeGuard {
+    stop_servers: bool,
+    owns_hooks: bool,
+}
 
 impl Drop for ActiveRuntimeGuard {
     fn drop(&mut self) {
+        if self.owns_hooks {
+            EVENTS
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_all();
+        }
+        if self.stop_servers {
+            stop_all_server();
+        }
         RUNTIME_ACTIVE.store(false, Ordering::SeqCst);
     }
 }
@@ -138,6 +150,12 @@ pub enum ActionError {
     AlreadyRunning,
     /// The actor task has stopped or its channel closed.
     RuntimeClosed,
+    /// The actor is running but its command queue has no free capacity.
+    QueueFull,
+    /// The actor panicked or its Tokio runtime canceled the task.
+    ActorFailed(String),
+    /// All asynchronous operation slots are occupied.
+    TooManyOperations,
     /// A managed resource with the same key already exists.
     AlreadyExists(String),
     /// A configured ZLMediaKit listener failed to bind (`start` returned `0`).
@@ -153,6 +171,9 @@ impl fmt::Display for ActionError {
                 write!(f, "a ZlmRuntime instance is already active in this process")
             }
             ActionError::RuntimeClosed => write!(f, "ZlmRuntime actor is closed"),
+            ActionError::QueueFull => write!(f, "ZlmRuntime action queue is full"),
+            ActionError::ActorFailed(reason) => write!(f, "ZlmRuntime actor failed: {reason}"),
+            ActionError::TooManyOperations => write!(f, "too many pending ZLMediaKit operations"),
             ActionError::AlreadyExists(key) => write!(f, "managed resource already exists: {key}"),
             ActionError::ServerBindFailed { name, port } => {
                 write!(f, "failed to start ZLMediaKit {name} server on port {port}")
@@ -287,6 +308,7 @@ pub struct RuntimeConfig {
     pub media_not_found_close: bool,
     /// Whether [`ZlmRuntime::shutdown`] calls `stop_all_server()`.
     pub stop_servers_on_shutdown: bool,
+    /// Queue capacity and maximum simultaneous statistic/SDP tasks (minimum one).
     pub action_buffer: usize,
     pub event_buffer: usize,
     pub log_buffer: usize,
@@ -525,7 +547,59 @@ pub enum ZlmEvent {
     },
 }
 
+enum InstanceResult {
+    Proxy {
+        key: StreamKey,
+        err: i32,
+        what: String,
+        sys_err: i32,
+    },
+    Pusher {
+        key: PusherKey,
+        err_code: i32,
+        err_msg: String,
+    },
+}
+
+impl InstanceResult {
+    fn current_event<P, U>(
+        self,
+        instance_id: u64,
+        proxies: &HashMap<StreamKey, (u64, P)>,
+        pushers: &HashMap<PusherKey, (u64, U)>,
+    ) -> Option<ZlmEvent> {
+        match self {
+            Self::Proxy {
+                key,
+                err,
+                what,
+                sys_err,
+            } if proxies.get(&key)?.0 == instance_id => Some(ZlmEvent::ProxyPlayResult {
+                key,
+                err,
+                what,
+                sys_err,
+            }),
+            Self::Pusher {
+                key,
+                err_code,
+                err_msg,
+            } if pushers.get(&key)?.0 == instance_id => Some(ZlmEvent::PusherResult {
+                key,
+                err_code,
+                err_msg,
+            }),
+            _ => None,
+        }
+    }
+}
+
 enum InternalMsg {
+    Result {
+        instance_id: u64,
+        result: InstanceResult,
+        permit: mpsc::OwnedPermit<ZlmEvent>,
+    },
     ProxyClosed {
         key: StreamKey,
         instance_id: u64,
@@ -564,10 +638,13 @@ impl ZlmHandle {
     }
 
     /// Attempts to send a [`ZlmAction`] without awaiting (useful inside sync contexts).
+    /// Returns [`ActionError::QueueFull`] on backpressure and
+    /// [`ActionError::RuntimeClosed`] when the actor has stopped accepting actions.
     pub fn try_dispatch(&self, action: ZlmAction) -> Result<(), ActionError> {
-        self.action_tx
-            .try_send(action)
-            .map_err(|_| ActionError::RuntimeClosed)
+        self.action_tx.try_send(action).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => ActionError::QueueFull,
+            mpsc::error::TrySendError::Closed(_) => ActionError::RuntimeClosed,
+        })
     }
 
     pub fn bound_ports(&self) -> &BoundPorts {
@@ -782,7 +859,7 @@ pub struct ZlmRuntime {
     handle: ZlmHandle,
     event_rx: Option<mpsc::Receiver<ZlmEvent>>,
     log_rx: Option<mpsc::Receiver<LogMessage>>,
-    actor_task: Option<JoinHandle<()>>,
+    actor_task: JoinHandle<()>,
 }
 
 impl ZlmRuntime {
@@ -795,7 +872,10 @@ impl ZlmRuntime {
         {
             return Err(ActionError::AlreadyRunning);
         }
-        let mut active_guard = Some(ActiveRuntimeGuard);
+        let mut guard = ActiveRuntimeGuard {
+            stop_servers: false,
+            owns_hooks: false,
+        };
 
         if let Some(env_cfg) = &config.env_init {
             apply_env_init(env_cfg);
@@ -804,15 +884,8 @@ impl ZlmRuntime {
             set_global_option(k, v);
         }
 
-        let bound_ports = match start_configured_servers(&config.servers) {
-            Ok(ports) => ports,
-            Err(err) => {
-                if config.stop_servers_on_shutdown {
-                    stop_all_server();
-                }
-                return Err(err);
-            }
-        };
+        guard.stop_servers = config.stop_servers_on_shutdown;
+        let bound_ports = start_configured_servers(&config.servers)?;
 
         let (action_tx, action_rx) = mpsc::channel(config.action_buffer.max(1));
         let (event_tx, event_rx) = mpsc::channel(config.event_buffer.max(1));
@@ -821,21 +894,22 @@ impl ZlmRuntime {
         let dropped_events = Arc::new(AtomicU64::new(0));
         let dropped_logs = Arc::new(AtomicU64::new(0));
 
+        guard.owns_hooks = true;
         install_event_hooks(&config, &event_tx, &log_tx, &dropped_events, &dropped_logs);
 
-        let guard = active_guard
-            .take()
-            .expect("ActiveRuntimeGuard must still be held");
-        let stop_on_shutdown = config.stop_servers_on_shutdown;
-        let actor_task = tokio::spawn(run_actor(
-            action_rx,
-            internal_rx,
+        // Construct the owner before spawning so even an unpolled task cleans up.
+        let state = ActorState {
+            next_id: 0,
+            proxies: HashMap::new(),
+            pushers: HashMap::new(),
+            rtp_servers: HashMap::new(),
             internal_tx,
             event_tx,
-            Arc::clone(&dropped_events),
-            stop_on_shutdown,
-            guard,
-        ));
+            dropped_events: Arc::clone(&dropped_events),
+            operations: Operations::new(config.action_buffer.max(1)),
+            _guard: guard,
+        };
+        let actor_task = tokio::spawn(run_actor(action_rx, internal_rx, state));
 
         let handle = ZlmHandle {
             action_tx,
@@ -848,7 +922,7 @@ impl ZlmRuntime {
             handle,
             event_rx: Some(event_rx),
             log_rx: if config.hooks.log { Some(log_rx) } else { None },
-            actor_task: Some(actor_task),
+            actor_task,
         })
     }
 
@@ -872,12 +946,18 @@ impl ZlmRuntime {
 
     /// Gracefully stops the actor, drops all managed handles, clears `EVENTS`, and
     /// optionally calls `stop_all_server()`.
-    pub async fn shutdown(mut self) -> Result<(), ActionError> {
-        let _ = self.handle.shutdown().await;
-        if let Some(task) = self.actor_task.take() {
-            let _ = task.await;
+    /// Returns [`ActionError::ActorFailed`] on cancellation or panic.
+    pub async fn shutdown(self) -> Result<(), ActionError> {
+        let shutdown = self.handle.shutdown().await;
+        self.actor_task
+            .await
+            .map_err(|err| ActionError::ActorFailed(err.to_string()))?;
+        // A handle may already have shut the actor down. Only accept a closed
+        // channel as success after the join confirms a clean exit.
+        match shutdown {
+            Err(ActionError::RuntimeClosed) => Ok(()),
+            other => other,
         }
-        Ok(())
     }
 }
 
@@ -1232,6 +1312,47 @@ fn install_event_hooks(
     }
 }
 
+struct Operations {
+    tasks: JoinSet<()>,
+    // A canceled waiter cannot cancel an already submitted C operation.
+    // Keep its slot occupied until the native callback fires or is freed.
+    slots: Arc<Semaphore>,
+}
+
+impl Operations {
+    fn new(limit: usize) -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            slots: Arc::new(Semaphore::new(limit)),
+        }
+    }
+
+    fn submit<F>(
+        &mut self,
+        mut reply: oneshot::Sender<Result<String, ActionError>>,
+        operation: impl FnOnce(OwnedSemaphorePermit) -> F + Send + 'static,
+    ) where
+        F: std::future::Future<Output = Result<String, AsyncError>> + Send + 'static,
+    {
+        if reply.is_closed() {
+            return;
+        }
+        let Ok(permit) = self.slots.clone().try_acquire_owned() else {
+            let _ = reply.send(Err(ActionError::TooManyOperations));
+            return;
+        };
+        self.tasks.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = reply.closed() => {}
+                result = operation(permit) => {
+                    let _ = reply.send(result.map_err(ActionError::from));
+                }
+            }
+        });
+    }
+}
+
 struct ActorState {
     next_id: u64,
     proxies: HashMap<StreamKey, (u64, ProxyPlayer)>,
@@ -1240,6 +1361,9 @@ struct ActorState {
     internal_tx: mpsc::UnboundedSender<InternalMsg>,
     event_tx: mpsc::Sender<ZlmEvent>,
     dropped_events: Arc<AtomicU64>,
+    operations: Operations,
+    // Last field so managed resources drop before global hooks and listeners.
+    _guard: ActiveRuntimeGuard,
 }
 
 impl ActorState {
@@ -1248,8 +1372,38 @@ impl ActorState {
         self.next_id
     }
 
+    // Reserve space before forwarding to the internal queue so retry callbacks
+    // remain bounded and never block a ZLM poller. Stale results drop the permit.
+    fn result_callback(&self, instance_id: u64) -> impl Fn(InstanceResult) + Send + Sync + 'static {
+        let internal = self.internal_tx.clone();
+        let events = self.event_tx.clone();
+        let dropped = Arc::clone(&self.dropped_events);
+        move |result| match events.clone().try_reserve_owned() {
+            Ok(permit) => {
+                let _ = internal.send(InternalMsg::Result {
+                    instance_id,
+                    result,
+                    permit,
+                });
+            }
+            Err(_) => {
+                dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn handle_internal(&mut self, msg: InternalMsg) {
         match msg {
+            InternalMsg::Result {
+                instance_id,
+                result,
+                permit,
+            } => {
+                if let Some(event) = result.current_event(instance_id, &self.proxies, &self.pushers)
+                {
+                    permit.send(event);
+                }
+            }
             InternalMsg::ProxyClosed {
                 key,
                 instance_id,
@@ -1342,19 +1496,14 @@ impl ActorState {
                 let instance_id = self.next_instance_id();
 
                 let key_res = key.clone();
-                let event_tx = self.event_tx.clone();
-                let dropped = Arc::clone(&self.dropped_events);
+                let send_result = self.result_callback(instance_id);
                 player.on_play_result(move |err, what, sys_err| {
-                    emit_event(
-                        &event_tx,
-                        &dropped,
-                        ZlmEvent::ProxyPlayResult {
-                            key: key_res.clone(),
-                            err,
-                            what,
-                            sys_err,
-                        },
-                    );
+                    send_result(InstanceResult::Proxy {
+                        key: key_res.clone(),
+                        err,
+                        what,
+                        sys_err,
+                    });
                 });
 
                 let key_close = key.clone();
@@ -1402,18 +1551,13 @@ impl ActorState {
                 let instance_id = self.next_instance_id();
 
                 let key_res = key.clone();
-                let event_tx = self.event_tx.clone();
-                let dropped = Arc::clone(&self.dropped_events);
+                let send_result = self.result_callback(instance_id);
                 pusher.on_result(move |err_code, err_msg| {
-                    emit_event(
-                        &event_tx,
-                        &dropped,
-                        ZlmEvent::PusherResult {
-                            key: key_res.clone(),
-                            err_code,
-                            err_msg,
-                        },
-                    );
+                    send_result(InstanceResult::Pusher {
+                        key: key_res.clone(),
+                        err_code,
+                        err_msg,
+                    });
                 });
 
                 let key_shut = key.clone();
@@ -1548,9 +1692,8 @@ impl ActorState {
                 let _ = reply.send(res);
             }
             ZlmAction::GetStatistic { reply } => {
-                tokio::spawn(async move {
-                    let res = async_api::get_statistic().await.map_err(ActionError::from);
-                    let _ = reply.send(res);
+                self.operations.submit(reply, |permit| {
+                    async_api::statistic_with_permit(Some(permit))
                 });
             }
             #[cfg(feature = "webrtc")]
@@ -1560,54 +1703,25 @@ impl ActorState {
                 url,
                 reply,
             } => {
-                tokio::spawn(async move {
-                    let res = async_api::get_answer_sdp(&typ, &offer, &url)
-                        .await
-                        .map_err(ActionError::from);
-                    let _ = reply.send(res);
+                self.operations.submit(reply, move |permit| async move {
+                    async_api::answer_sdp_with_permit(&typ, &offer, &url, Some(permit)).await
                 });
             }
             ZlmAction::Shutdown { reply } => return Some(reply),
         }
         None
     }
-
-    fn teardown(&mut self, stop_on_shutdown: bool) {
-        self.proxies.clear();
-        self.pushers.clear();
-        self.rtp_servers.clear();
-        EVENTS
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear_all();
-        if stop_on_shutdown {
-            stop_all_server();
-        }
-    }
 }
 
 async fn run_actor(
     mut action_rx: mpsc::Receiver<ZlmAction>,
     mut internal_rx: mpsc::UnboundedReceiver<InternalMsg>,
-    internal_tx: mpsc::UnboundedSender<InternalMsg>,
-    event_tx: mpsc::Sender<ZlmEvent>,
-    dropped_events: Arc<AtomicU64>,
-    stop_on_shutdown: bool,
-    _active_guard: ActiveRuntimeGuard,
+    mut state: ActorState,
 ) {
-    let mut state = ActorState {
-        next_id: 0,
-        proxies: HashMap::new(),
-        pushers: HashMap::new(),
-        rtp_servers: HashMap::new(),
-        internal_tx,
-        event_tx,
-        dropped_events,
-    };
-
     let shutdown_reply = loop {
         tokio::select! {
             biased;
+            Some(_) = state.operations.tasks.join_next(), if !state.operations.tasks.is_empty() => {}
             Some(internal) = internal_rx.recv() => {
                 state.handle_internal(internal);
             }
@@ -1624,8 +1738,96 @@ async fn run_actor(
         }
     };
 
-    state.teardown(stop_on_shutdown);
+    action_rx.close();
+    state.operations.tasks.shutdown().await;
+    drop(state);
     if let Some(reply) = shutdown_reply {
         let _ = reply.send(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_dispatch_distinguishes_full_recovered_and_closed() {
+        let (action_tx, mut rx) = mpsc::channel(1);
+        let handle = ZlmHandle {
+            action_tx,
+            bound_ports: BoundPorts::default(),
+            dropped_events: Arc::default(),
+            dropped_logs: Arc::default(),
+        };
+        let send = || {
+            handle.try_dispatch(ZlmAction::ListProxies {
+                reply: oneshot::channel().0,
+            })
+        };
+        assert_eq!(send(), Ok(()));
+        assert_eq!(send(), Err(ActionError::QueueFull));
+        rx.try_recv().unwrap();
+        assert_eq!(send(), Ok(()));
+        drop(rx);
+        assert_eq!(send(), Err(ActionError::RuntimeClosed));
+    }
+
+    #[test]
+    fn results_require_the_current_instance_even_when_keys_are_reused() {
+        let proxy = StreamKey::with_default_vhost("live", "test");
+        let pusher = PusherKey::with_default_vhost("rtsp", "live", "test");
+        let play = || InstanceResult::Proxy {
+            key: proxy.clone(),
+            err: 1,
+            what: "retry".into(),
+            sys_err: 2,
+        };
+        let publish = || InstanceResult::Pusher {
+            key: pusher.clone(),
+            err_code: 3,
+            err_msg: "failed".into(),
+        };
+        let mut proxies = HashMap::from([(proxy.clone(), (1, ()))]);
+        let mut pushers = HashMap::from([(pusher.clone(), (2, ()))]);
+        let late_play = play();
+        let late_publish = publish();
+        proxies.remove(&proxy);
+        pushers.remove(&pusher);
+        assert!(play().current_event(1, &proxies, &pushers).is_none());
+        assert!(publish().current_event(2, &proxies, &pushers).is_none());
+        proxies.insert(proxy.clone(), (3, ()));
+        pushers.insert(pusher.clone(), (4, ()));
+        assert!(late_play.current_event(1, &proxies, &pushers).is_none());
+        assert!(late_publish.current_event(2, &proxies, &pushers).is_none());
+        assert!(matches!(play().current_event(3, &proxies, &pushers),
+            Some(ZlmEvent::ProxyPlayResult { key, err: 1, what, sys_err: 2 }) if key == proxy && what == "retry"));
+        assert!(matches!(publish().current_event(4, &proxies, &pushers),
+            Some(ZlmEvent::PusherResult { key, err_code: 3, err_msg }) if key == pusher && err_msg == "failed"));
+    }
+
+    #[tokio::test]
+    async fn operations_limit_native_work_and_cancel_waiters() {
+        let mut ops = Operations::new(1);
+        let (started, permit) = oneshot::channel();
+        let (reply, waiter) = oneshot::channel();
+        ops.submit(reply, |slot| async move {
+            started.send(slot).unwrap();
+            std::future::pending().await
+        });
+        // Simulate a native callback retaining the permit after cancellation.
+        let native = permit.await.unwrap();
+        drop(waiter);
+        ops.tasks.join_next().await.unwrap().unwrap();
+        let (reply, waiter) = oneshot::channel();
+        ops.submit(reply, |_| async { Ok(String::new()) });
+        assert_eq!(waiter.await.unwrap(), Err(ActionError::TooManyOperations));
+        drop(native);
+
+        let (reply, waiter) = oneshot::channel();
+        ops.submit(reply, |_slot| std::future::pending());
+        assert_eq!(ops.tasks.len(), 1);
+        ops.tasks.shutdown().await;
+        assert!(waiter.await.is_err());
+        assert!(ops.tasks.is_empty());
     }
 }

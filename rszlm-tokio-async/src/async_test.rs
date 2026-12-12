@@ -346,7 +346,8 @@ fn action_runtime_lifecycle_resources_and_logs() {
             ..Default::default()
         })
         .expect("restart ZlmRuntime after shutdown");
-        rt.shutdown().await.expect("shutdown second runtime");
+        rt.handle().shutdown().await.expect("shutdown via handle");
+        rt.shutdown().await.expect("join already stopped runtime");
     });
 }
 
@@ -421,4 +422,30 @@ fn action_runtime_async_http_hook_and_drop_fallback() {
         let _ = responder_task.await;
         rt.shutdown().await.expect("shutdown HTTP runtime");
     });
+}
+
+#[test]
+fn canceled_actor_clears_hooks_and_reports_failure() {
+    init_zlm();
+    let _lock = EVENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for poll_actor in [false, true] {
+        let (rt, events) = block_on(async {
+            let mut rt = ZlmRuntime::start(RuntimeConfig {
+                stop_servers_on_shutdown: false,
+                ..Default::default()
+            })
+            .unwrap();
+            if poll_actor {
+                rt.handle().list_proxies().await.unwrap();
+            }
+            let events = rt.take_events().unwrap();
+            (rt, events)
+        });
+        // block_on drops its current-thread Tokio runtime, canceling the actor.
+        assert!(events.is_closed());
+        assert!(matches!(
+            block_on(rt.shutdown()),
+            Err(ActionError::ActorFailed(_))
+        ));
+    }
 }

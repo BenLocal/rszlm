@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit};
 
 use rszlm::{
     frame::Frame,
@@ -69,10 +69,16 @@ pub struct HttpResponseSnapshot {
 
 /// Queries ZLMediaKit memory and object statistics asynchronously.
 pub async fn get_statistic() -> Result<String, AsyncError> {
+    statistic_with_permit(None).await
+}
+
+pub(crate) async fn statistic_with_permit(
+    permit: Option<OwnedSemaphorePermit>,
+) -> Result<String, AsyncError> {
     let (tx, rx) = oneshot::channel();
-    let mut tx = Some(tx);
+    let mut tx = Some((tx, permit));
     init::get_statistic(move |dump| {
-        if let Some(tx) = tx.take() {
+        if let Some((tx, _permit)) = tx.take() {
             let _ = tx.send(dump);
         }
     });
@@ -220,11 +226,21 @@ pub async fn http_download(
 /// Generates a WebRTC answer SDP asynchronously.
 #[cfg(feature = "webrtc")]
 pub async fn get_answer_sdp(typ: &str, offer: &str, url: &str) -> Result<String, AsyncError> {
+    answer_sdp_with_permit(typ, offer, url, None).await
+}
+
+#[cfg(feature = "webrtc")]
+pub(crate) async fn answer_sdp_with_permit(
+    typ: &str,
+    offer: &str,
+    url: &str,
+    permit: Option<OwnedSemaphorePermit>,
+) -> Result<String, AsyncError> {
     let (tx, rx) = oneshot::channel();
-    let tx = std::sync::Mutex::new(Some(tx));
+    let tx = std::sync::Mutex::new(Some((tx, permit)));
     webrtc::get_answer_sdp(
         Box::new(move |answer, err| {
-            if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some((tx, _permit)) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let res = match (answer, err) {
                     (Some(sdp), _) => Ok(sdp),
                     (None, Some(e)) => Err(AsyncError::Message(e)),
