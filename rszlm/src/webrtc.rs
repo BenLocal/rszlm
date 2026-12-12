@@ -163,47 +163,110 @@ pub fn list_rooms() -> Vec<String> {
     ROOM_LIST_SLOT.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
 }
 
-// `mk_webrtc_get_proxy_player_info` provides no `user_data` and its success path
-// fires asynchronously on the transport thread (`getTransportInfo`), so callbacks are
-// paired via a global FIFO. Under concurrent calls, responses may arrive out of order
-// (a C API limitation); intended for diagnostics, so serialize calls if ordering matters.
-static PROXY_INFO_QUEUE: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::VecDeque<ProxyPlayerInfoCallbackFn>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+// The C callback has no user_data. Only one request can be in flight, even
+// when synchronous and asynchronous callers share the same process.
+type ProxyInfoCallback = Box<dyn FnOnce(Result<String, String>) + Send>;
+type StartQuery = Box<dyn FnOnce() + Send>;
 
-type ProxyPlayerInfoCallbackFn = Box<dyn FnOnce(Result<String, String>) + Send + 'static>;
+#[derive(Default)]
+struct ProxyInfoQueue {
+    pending: std::collections::VecDeque<(StartQuery, ProxyInfoCallback)>,
+    active: Option<ProxyInfoCallback>,
+    driving: bool,
+}
+
+static PROXY_INFO: std::sync::LazyLock<std::sync::Mutex<ProxyInfoQueue>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn proxy_info_queue() -> std::sync::MutexGuard<'static, ProxyInfoQueue> {
+    PROXY_INFO.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn enqueue_query(start: StartQuery, cb: ProxyInfoCallback) {
+    proxy_info_queue().pending.push_back((start, cb));
+    drive_queries();
+}
+
+fn drive_queries() {
+    let mut queue = proxy_info_queue();
+    if queue.driving {
+        return;
+    }
+    queue.driving = true;
+    while queue.active.is_none() {
+        let Some((start, cb)) = queue.pending.pop_front() else {
+            break;
+        };
+        queue.active = Some(cb);
+        // Errors can call back inline. Let this loop drain synchronous results
+        // without recursing or holding the lock across C or user code.
+        drop(queue);
+        start();
+        queue = proxy_info_queue();
+    }
+    queue.driving = false;
+}
+
+fn complete_query(result: Result<String, String>) {
+    let cb = proxy_info_queue().active.take();
+    if let Some(cb) = cb {
+        crate::ffi_guard(|| cb(result));
+        drive_queries();
+    }
+}
 
 extern "C" fn on_proxy_player_info(
     info_json: *const ::std::os::raw::c_char,
     err: *const ::std::os::raw::c_char,
 ) {
     crate::ffi_guard(|| unsafe {
-        let cb = PROXY_INFO_QUEUE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front();
-        if let Some(cb) = cb {
-            // Note: C passes either `strdup`'d strings or static literals with no way to
-            // distinguish them, so we copy without freeing (minor upstream-inherent leak).
-            let result = if !info_json.is_null() {
-                Ok(const_ptr_to_string!(info_json))
-            } else {
-                Err(const_ptr_to_string!(err))
-            };
-            cb(result);
-        }
+        // C returns both static and allocated strings without an ownership tag.
+        complete_query(if !info_json.is_null() {
+            Ok(const_ptr_to_string!(info_json))
+        } else {
+            Err(const_ptr_to_string!(err))
+        });
     });
 }
 
 /// Queries transport info (JSON) for a WebRTC proxy player.
-/// The callback may fire asynchronously on a ZLMediaKit thread; see module comments on concurrency.
+/// Requests run serially across the process and retain the player until completion.
+/// The callback may run inline or on a ZLMediaKit thread.
 pub fn get_proxy_player_info<T>(player: &ProxyPlayer, cb: T)
 where
     T: FnOnce(Result<String, String>) + Send + 'static,
 {
-    PROXY_INFO_QUEUE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back(Box::new(cb));
-    unsafe { mk_webrtc_get_proxy_player_info(player.inner(), Some(on_proxy_player_info)) }
+    let player = player.retain();
+    let keep_alive = player.retain();
+    enqueue_query(
+        Box::new(move || unsafe {
+            mk_webrtc_get_proxy_player_info(player.inner(), Some(on_proxy_player_info))
+        }),
+        Box::new(move |result| {
+            let _player = keep_alive;
+            cb(result);
+        }),
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn proxy_info_serializes_delayed_and_inline_results() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let first = tx.clone();
+    enqueue_query(Box::new(|| {}), Box::new(move |r| first.send(r).unwrap()));
+    let second = tx.clone();
+    enqueue_query(
+        Box::new(|| complete_query(Err("second".into()))),
+        Box::new(move |r| second.send(r).unwrap()),
+    );
+    enqueue_query(
+        Box::new(|| complete_query(Ok("third".into()))),
+        Box::new(move |r| tx.send(r).unwrap()),
+    );
+    assert!(rx.try_recv().is_err());
+    complete_query(Ok("first".into()));
+    assert_eq!(rx.try_recv().unwrap(), Ok("first".into()));
+    assert_eq!(rx.try_recv().unwrap(), Err("second".into()));
+    assert_eq!(rx.try_recv().unwrap(), Ok("third".into()));
 }

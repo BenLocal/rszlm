@@ -96,6 +96,7 @@ rszlm-tokio-async = { version = "0.2" }
 
 1. **`rszlm_tokio_async::async_api`**
    - 一次性回调 `Future` 封装：`get_statistic`、`spawn_on_thread`、`spawn_on_thread_delay`、`http_request`、`http_download`、`media_start_send_rtp`、`rtp_server_connect`，以及 `webrtc` feature 下的 `get_answer_sdp`、`add_room_keeper`、`del_room_keeper`、`get_proxy_player_info`。
+   - `get_proxy_player_info` 在进程内串行查询，避免不同播放器的结果错配。取消等待后，已提交的查询仍会保留播放器，直到原生回调返回。
    - 有界非阻塞帧流：`FrameStream`，通过 `try_send` 从媒体回调中转发解码帧。
 
 2. **`rszlm_tokio_async::action`**

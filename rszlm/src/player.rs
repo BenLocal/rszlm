@@ -4,33 +4,42 @@ use rszlm_sys::*;
 
 use crate::{box_to_mut_void_ptr, const_ptr_to_string, const_str_to_ptr, init::EnvIni, obj::Track};
 
-pub struct ProxyPlayer(mk_proxy_player);
+pub struct ProxyPlayer(std::sync::Arc<ProxyHandle>);
+
+struct ProxyHandle {
+    raw: mk_proxy_player,
+}
 
 impl From<mk_proxy_player> for ProxyPlayer {
     fn from(sender: mk_proxy_player) -> Self {
-        ProxyPlayer(sender)
+        Self(std::sync::Arc::new(ProxyHandle { raw: sender }))
     }
 }
 
 impl ProxyPlayer {
-    #[allow(dead_code)]
+    // A queued query must retain the native handle until its callback completes.
+    #[cfg(feature = "webrtc")]
+    pub(crate) fn retain(&self) -> Self {
+        Self(self.0.clone())
+    }
+
     pub(crate) fn inner(&self) -> mk_proxy_player {
-        self.0
+        self.0.raw
     }
 
     pub fn set_options(&self, key: &str, val: &str) {
         let key = const_str_to_ptr!(key);
         let val = const_str_to_ptr!(val);
-        unsafe { mk_proxy_player_set_option(self.0, key.as_ptr(), val.as_ptr()) }
+        unsafe { mk_proxy_player_set_option(self.inner(), key.as_ptr(), val.as_ptr()) }
     }
 
     pub fn play(&self, url: &str) {
         let url = const_str_to_ptr!(url);
-        unsafe { mk_proxy_player_play(self.0, url.as_ptr()) };
+        unsafe { mk_proxy_player_play(self.inner(), url.as_ptr()) };
     }
 
     pub fn total_reader_count(&self) -> i32 {
-        unsafe { mk_proxy_player_total_reader_count(self.0) }
+        unsafe { mk_proxy_player_total_reader_count(self.inner()) }
     }
 
     pub fn on_close<T>(&self, cb: T)
@@ -47,7 +56,7 @@ impl ProxyPlayer {
             // `*_on_close2` ties the boxed closure to ZLMediaKit's shared_ptr
             // deleter, so it is freed on re-register and on player destruction.
             mk_proxy_player_set_on_close2(
-                self.0,
+                self.inner(),
                 Some(proxy_player_on_close),
                 box_to_mut_void_ptr!(cb),
                 Some(free_on_close_cb),
@@ -63,7 +72,7 @@ impl ProxyPlayer {
         let cb: OnCloseCallbackFn = Box::new(cb);
         unsafe {
             mk_proxy_player_set_on_play_result(
-                self.0,
+                self.inner(),
                 Some(proxy_player_on_close),
                 box_to_mut_void_ptr!(cb),
                 Some(free_on_close_cb),
@@ -72,16 +81,16 @@ impl ProxyPlayer {
     }
 }
 
-impl Drop for ProxyPlayer {
+impl Drop for ProxyHandle {
     fn drop(&mut self) {
         unsafe {
-            mk_proxy_player_release(self.0);
+            mk_proxy_player_release(self.raw);
         }
     }
 }
 
-unsafe impl Sync for ProxyPlayer {}
-unsafe impl Send for ProxyPlayer {}
+unsafe impl Sync for ProxyHandle {}
+unsafe impl Send for ProxyHandle {}
 
 pub struct ProxyPlayerBuilder {
     vhost: String,
@@ -169,7 +178,7 @@ impl ProxyPlayerBuilder {
     }
 
     pub fn build(self) -> ProxyPlayer {
-        let tmp = ProxyPlayer(unsafe {
+        let tmp = ProxyPlayer::from(unsafe {
             let vhost = const_str_to_ptr!(self.vhost);
             let app = const_str_to_ptr!(self.app);
             let stream = const_str_to_ptr!(self.stream);

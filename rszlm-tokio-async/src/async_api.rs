@@ -290,7 +290,12 @@ pub async fn del_room_keeper(room_key: &str) -> Result<Option<String>, AsyncErro
 #[cfg(feature = "webrtc")]
 pub async fn get_proxy_player_info(player: &ProxyPlayer) -> Result<String, AsyncError> {
     let (tx, rx) = oneshot::channel();
+    // Keep waiting futures out of the native queue. A canceled waiter can
+    // disappear immediately, but a submitted query owns the gate until callback.
+    static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = GATE.lock().await;
     webrtc::get_proxy_player_info(player, move |res| {
+        drop(guard);
         let _ = tx.send(res.map_err(AsyncError::Message));
     });
     rx.await.map_err(|_| AsyncError::Canceled)?
