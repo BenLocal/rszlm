@@ -101,10 +101,12 @@ rszlm-tokio-async = { version = "0.2" }
 
 2. **`rszlm_tokio_async::action`**
    - 单 Actor 运行时 `ZlmRuntime` / `ZlmHandle` / `ZlmAction` / `ZlmEvent`，在运行时内部统一管理 `ProxyPlayer`、`Pusher` 与 `RtpServer` 实例生命周期。
+   - 运行时先注册钩子，再启动监听。绑定失败时恢复原有钩子。若本次启动已成功打开其他监听，回滚会调用全局 `stop_all_server()`，即使 `stop_servers_on_shutdown = false` 也会停止同一进程中的其他 ZLM 服务。共享进程可在外部管理监听，保持 `servers` 为空。
+   - 取消 `start_proxy`、`start_pusher` 或 `open_rtp_server` 的等待后，Actor 会跳过尚未开始的创建，并在成功结果无法送达时释放新资源。结果已成功发送后，资源需由调用方显式停止或随运行时释放。
    - `try_dispatch` 在命令队列已满时返回 `ActionError::QueueFull`，在 Actor 停止接收命令时返回 `ActionError::RuntimeClosed`。需要等待队列腾出空间时可使用 `dispatch().await`。
-   - Actor 转发播放和推流结果前会校验实例 ID，忽略已停止或被同名新实例替换的回调。已进入公共事件队列的事件仍按原顺序交付。
+   - 每个代理和推流实例最多暂存 `event_buffer` 个结果（最小 1）。Actor 校验实例 ID 后才向公共事件队列投递，已停止实例的迟到回调不会占用新实例的容量。已进入公共事件队列的事件仍按原顺序交付。
    - 通过 Actor 发起的统计和 SDP 请求共用 `action_buffer` 指定的并发上限（默认 256，最小 1）。达到上限时返回 `ActionError::TooManyOperations`。取消等待后，已提交的原生请求仍占用名额，直到回调返回或被释放。
-   - `ZlmRuntime::shutdown()` 会取消并等待未完成的 Tokio 子任务。若 Actor 被取消或发生 panic，运行时会清理全局回调并按配置停止服务，调用方会收到 `ActionError::ActorFailed`。
+   - `ZlmRuntime::shutdown()` 调用时立即发出独立的关闭信号，丢弃返回的 Future 也不会撤销关闭。Actor 优先处理关闭信号，未执行的排队命令会被丢弃。使用 `.await` 等待子任务取消和资源清理完成。若 Actor 被取消或发生 panic，运行时会清理全局回调并按配置停止服务，调用方会收到 `ActionError::ActorFailed`。
    - ZLMediaKit 全局事件（`ZlmEvent`）与高频日志（`LogMessage`）拆分到独立通道，均在 C 回调中通过非阻塞 `try_send` 投递。
    - 鉴权与 HTTP 钩子携带 `Send` 的 `Owned*Invoker` 应答器，可移入 `tokio::spawn` 异步处理；若业务未显式回复即丢弃，`Drop` 时会自动回复默认拒绝或错误状态码，避免请求挂起。
 

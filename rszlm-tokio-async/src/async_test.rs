@@ -449,3 +449,145 @@ fn canceled_actor_clears_hooks_and_reports_failure() {
         ));
     }
 }
+
+#[test]
+fn failed_start_rolls_back_listeners_even_when_normal_shutdown_preserves_them() {
+    init_zlm();
+    let _lock = EVENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    block_on(async {
+        // ZLM binds IPv6 wildcard sockets when IPv6 is available.
+        let occupied = TcpListener::bind("[::]:0")
+            .or_else(|_| TcpListener::bind("0.0.0.0:0"))
+            .unwrap();
+        let addr = occupied.local_addr().unwrap();
+        let free = TcpListener::bind((addr.ip(), 0)).unwrap();
+        let http = free.local_addr().unwrap().port();
+        drop(free);
+        let (tx, mut logs) = tokio::sync::mpsc::unbounded_channel();
+        rszlm::event::EVENTS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_log(move |msg| {
+                if msg.message.contains("rollback_hook_probe") {
+                    let _ = tx.send(());
+                }
+            });
+        let result = ZlmRuntime::start(RuntimeConfig {
+            servers: ServerConfig {
+                http: Some((http, false)),
+                rtsp: Some((addr.port(), false)),
+                ..Default::default()
+            },
+            hooks: HookSubscriptions {
+                http_request: true,
+                ..Default::default()
+            },
+            stop_servers_on_shutdown: false,
+            ..Default::default()
+        });
+        assert!(matches!(
+            result,
+            Err(ActionError::ServerBindFailed { name: "rtsp", .. })
+        ));
+        log_printf(
+            2,
+            file!(),
+            "async_test",
+            line!() as i32,
+            "rollback_hook_probe",
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), logs.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        // Socket closure may finish on a native poller.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while TcpListener::bind((addr.ip(), http)).is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("HTTP listener leaked after RTSP failed");
+        let rt = ZlmRuntime::start(RuntimeConfig {
+            stop_servers_on_shutdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        rt.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn canceled_creation_requests_leave_no_managed_resources() {
+    use crate::action::{PusherKey, ZlmAction};
+    init_zlm();
+    let _lock = EVENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    block_on(async {
+        let rt = ZlmRuntime::start(RuntimeConfig {
+            stop_servers_on_shutdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let h = rt.handle();
+        // On this single-thread runtime all reply receivers disappear before
+        // the actor can process the commands.
+        h.try_dispatch(ZlmAction::StartProxy {
+            key: StreamKey::with_default_vhost("live", "canceled"),
+            url: "rtsp://127.0.0.1:1/test".into(),
+            config: Default::default(),
+            reply: oneshot::channel().0,
+        })
+        .unwrap();
+        h.try_dispatch(ZlmAction::StartPusher {
+            key: PusherKey::with_default_vhost("rtsp", "live", "canceled"),
+            url: "rtsp://127.0.0.1:1/test".into(),
+            config: Default::default(),
+            reply: oneshot::channel().0,
+        })
+        .unwrap();
+        let mut open = Box::pin(h.open_rtp_server("canceled", Default::default()));
+        std::future::poll_fn(|cx| {
+            assert!(open.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(open);
+        assert!(h.list_proxies().await.unwrap().is_empty());
+        assert!(h.list_pushers().await.unwrap().is_empty());
+        assert!(h.list_rtp_servers().await.unwrap().is_empty());
+        rt.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn shutdown_survives_a_full_queue_and_a_dropped_waiter() {
+    use crate::action::ZlmAction;
+    init_zlm();
+    let _lock = EVENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    block_on(async {
+        let rt = ZlmRuntime::start(RuntimeConfig {
+            action_buffer: 1,
+            stop_servers_on_shutdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let h = rt.handle();
+        let (reply, rx) = oneshot::channel();
+        h.try_dispatch(ZlmAction::ListProxies { reply }).unwrap();
+        drop(rt.shutdown());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert!(rx.await.is_err());
+            assert_eq!(h.list_proxies().await, Err(ActionError::RuntimeClosed));
+        })
+        .await
+        .unwrap();
+        let next = ZlmRuntime::start(RuntimeConfig {
+            stop_servers_on_shutdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        next.shutdown().await.unwrap();
+    });
+}

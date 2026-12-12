@@ -76,6 +76,12 @@ impl Event {
         unsafe { mk_events_listen(&self.inner as *const mk_events) }
     }
 
+    /// Reinstalls callbacks previously saved with `std::mem::take` on `EVENTS`.
+    pub fn restore(&mut self, previous: Self) {
+        *self = previous;
+        self.subscribe();
+    }
+
     /// Clears every registered event callback and unsubscribes from ZLMediaKit.
     pub fn clear_all(&mut self) {
         *self = Self::new();
