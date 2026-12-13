@@ -450,17 +450,33 @@ fn canceled_actor_clears_hooks_and_reports_failure() {
     }
 }
 
+fn occupy_tcp_port(addr: std::net::SocketAddr) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Socket, Type};
+
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
+    if addr.is_ipv6() {
+        // Match ZLM's dual-stack listener so IPv4 conflicts are detected too.
+        socket.set_only_v6(false)?;
+    }
+    // ZLM's SO_REUSEADDR can share an ordinary Windows listener's port.
+    #[cfg(windows)]
+    socket.set_exclusive_address(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1)?;
+    Ok(socket.into())
+}
+
 #[test]
 fn failed_start_rolls_back_listeners_even_when_normal_shutdown_preserves_them() {
     init_zlm();
     let _lock = EVENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     block_on(async {
         // ZLM binds IPv6 wildcard sockets when IPv6 is available.
-        let occupied = TcpListener::bind("[::]:0")
-            .or_else(|_| TcpListener::bind("0.0.0.0:0"))
+        let occupied = occupy_tcp_port(([0; 8], 0).into())
+            .or_else(|_| occupy_tcp_port(([0; 4], 0).into()))
             .unwrap();
         let addr = occupied.local_addr().unwrap();
-        let free = TcpListener::bind((addr.ip(), 0)).unwrap();
+        let free = occupy_tcp_port((addr.ip(), 0).into()).unwrap();
         let http = free.local_addr().unwrap().port();
         drop(free);
         let (tx, mut logs) = tokio::sync::mpsc::unbounded_channel();
@@ -504,7 +520,7 @@ fn failed_start_rolls_back_listeners_even_when_normal_shutdown_preserves_them() 
         );
         // Socket closure may finish on a native poller.
         tokio::time::timeout(Duration::from_secs(3), async {
-            while TcpListener::bind((addr.ip(), http)).is_err() {
+            while occupy_tcp_port((addr.ip(), http).into()).is_err() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
