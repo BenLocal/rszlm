@@ -73,6 +73,10 @@ impl Event {
     }
 
     fn subscribe(&mut self) {
+        // ZLM checks on_mk_log, formats the message, then loads the pointer
+        // again on its logger thread. Keep the trampoline installed across
+        // hook changes and switch only the Rust callback under EVENTS.
+        self.inner.on_mk_log = Some(on_mk_log);
         unsafe { mk_events_listen(&self.inner as *const mk_events) }
     }
 
@@ -82,10 +86,10 @@ impl Event {
         self.subscribe();
     }
 
-    /// Clears every registered event callback and unsubscribes from ZLMediaKit.
+    /// Clears all Rust callbacks. The native log trampoline stays installed.
     pub fn clear_all(&mut self) {
         *self = Self::new();
-        unsafe { mk_events_listen(ptr::null()) }
+        self.subscribe();
     }
 
     pub fn on_media_changed(
@@ -320,13 +324,11 @@ impl Event {
 
     pub fn on_log(&mut self, cb: impl Fn(LogMessage) + Sync + Send + 'static) {
         self.on_log = Some(Arc::new(cb));
-        self.inner.on_mk_log = Some(on_mk_log);
         self.subscribe();
     }
 
     pub fn clear_log(&mut self) {
         self.on_log = None;
-        self.inner.on_mk_log = None;
         self.subscribe();
     }
 
