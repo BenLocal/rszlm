@@ -181,10 +181,9 @@ fn verify_prebuilt_sha256(url: &str, bytes: &[u8]) -> io::Result<()> {
 fn run_checked(cmd: &mut Command, label: &str) -> io::Result<()> {
     let status = cmd.status()?;
     if !status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("{label} failed with exit status: {status}"),
-        ));
+        return Err(io::Error::other(format!(
+            "{label} failed with exit status: {status}"
+        )));
     }
     Ok(())
 }
@@ -207,10 +206,9 @@ fn download_prebuilt(url: &str) -> io::Result<()> {
     println!("cargo:warning=downloading prebuilt ZLMediaKit from {url}");
 
     let resp = ureq::get(url).call().map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::Other,
-            format!("failed to download prebuilt ZLMediaKit from {url}: {e}"),
-        )
+        io::Error::other(format!(
+            "failed to download prebuilt ZLMediaKit from {url}: {e}"
+        ))
     })?;
     // owned body reader: streams without ureq's default 10 MB read cap
     let (_, body) = resp.into_parts();
@@ -222,14 +220,10 @@ fn download_prebuilt(url: &str) -> io::Result<()> {
 
     // archive layout is `./include/...` and `./lib/...` at the top level
     if is_zip {
-        let mut zip = zip::ZipArchive::new(io::Cursor::new(&buf)).map_err(|e| {
-            io::Error::new(io::ErrorKind::Other, format!("invalid zip archive: {e}"))
-        })?;
+        let mut zip = zip::ZipArchive::new(io::Cursor::new(&buf))
+            .map_err(|e| io::Error::other(format!("invalid zip archive: {e}")))?;
         zip.extract(&tmp).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("failed to extract prebuilt zip archive: {e}"),
-            )
+            io::Error::other(format!("failed to extract prebuilt zip archive: {e}"))
         })?;
     } else {
         let gz = flate2::read::GzDecoder::new(io::Cursor::new(&buf));
@@ -248,18 +242,17 @@ fn download_prebuilt(url: &str) -> io::Result<()> {
 fn build() -> io::Result<()> {
     let src = src_path();
     // download from github or gitee
-    if !&src.parent().unwrap().exists() {
-        std::fs::create_dir_all(&src.parent().unwrap())?;
-    }
+    let parent = src.parent().unwrap();
+    std::fs::create_dir_all(parent)?;
 
-    if !&src.exists() {
+    if !src.exists() {
         run_checked(
             Command::new("git")
                 .arg("clone")
                 .arg("--depth")
                 .arg("1")
                 .arg(git_src())
-                .current_dir(&src.parent().unwrap()),
+                .current_dir(parent),
             "git clone ZLMediaKit",
         )?;
 
@@ -274,7 +267,7 @@ fn build() -> io::Result<()> {
         )?;
     }
 
-    let mut cmake = cmake::Config::new(&src_path());
+    let mut cmake = cmake::Config::new(&src);
 
     // Add parallel build configuration
     #[cfg(target_os = "windows")]
@@ -282,7 +275,7 @@ fn build() -> io::Result<()> {
     #[cfg(not(target_os = "windows"))]
     cmake.build_arg(format!("-j{}", num_cpus::get()));
 
-    cmake.profile("Release").out_dir(&src_install_path());
+    cmake.profile("Release").out_dir(src_install_path());
 
     if is_static() {
         cmake.define("ENABLE_API_STATIC_LIB", "ON");
@@ -302,28 +295,23 @@ fn build() -> io::Result<()> {
     if is_static() {
         // when static build, zlm only install mk_api static lib
         // so we copy all static libs to zlm-install/lib
-        std::fs::read_dir(src_path().join(zlm_release_path()))?
-            .into_iter()
-            .for_each(|e| {
-                if let Ok(entry) = e {
-                    if entry.file_type().unwrap().is_file() {
-                        let file_name = entry.file_name();
-                        let file_name = file_name.to_str().unwrap();
-                        if file_name.ends_with(".a")
-                            || file_name.ends_with(".lib")
-                            || file_name.ends_with(".so")
-                            || file_name.ends_with(".dylib")
-                            || file_name.ends_with(".dll")
-                        {
-                            std::fs::copy(
-                                &src_path().join(zlm_release_path()).join(file_name),
-                                &src_install_path().join("lib").join(file_name),
-                            )
+        std::fs::read_dir(src_path().join(zlm_release_path()))?.for_each(|e| {
+            if let Ok(entry) = e {
+                if entry.file_type().unwrap().is_file() {
+                    let file_name = entry.file_name();
+                    let file_name = file_name.to_str().unwrap();
+                    if file_name.ends_with(".a")
+                        || file_name.ends_with(".lib")
+                        || file_name.ends_with(".so")
+                        || file_name.ends_with(".dylib")
+                        || file_name.ends_with(".dll")
+                    {
+                        std::fs::copy(entry.path(), src_install_path().join("lib").join(file_name))
                             .unwrap();
-                        }
                     }
                 }
-            });
+            }
+        });
     }
 
     Ok(())
@@ -441,7 +429,6 @@ fn link_static(zlm_link_path: &PathBuf) {
 
 fn select_static_libs(zlm_link_path: &PathBuf) -> io::Result<Vec<String>> {
     Ok(std::fs::read_dir(zlm_link_path)?
-        .into_iter()
         .filter_map(|entry| {
             let entry = entry.ok()?;
             if entry.file_type().unwrap().is_file() {
@@ -515,8 +502,7 @@ fn buildgen() {
             // WebRTC + libsrtp, so there is no separate libsrtp source build here.
             let url = prebuilt_url();
             let header_exists =
-                std::fs::metadata(&src_install_path().join("include").join("mk_mediakit.h"))
-                    .is_ok();
+                std::fs::metadata(src_install_path().join("include").join("mk_mediakit.h")).is_ok();
             let cached_url = std::fs::read_to_string(src_install_path().join(".prebuilt_url")).ok();
             if !header_exists || cached_url.as_deref() != Some(url.as_str()) {
                 download_prebuilt(&url).unwrap();
@@ -525,7 +511,7 @@ fn buildgen() {
             // source build: ZLMediaKit (incl. the webrtc feature) needs libsrtp at
             // build time, so resolve/build it before compiling ZLMediaKit.
             find_libsrtp2();
-            if std::fs::metadata(&src_install_path().join("lib").join("libzlmediakit.a")).is_err() {
+            if std::fs::metadata(src_install_path().join("lib").join("libzlmediakit.a")).is_err() {
                 build().unwrap();
             }
         }
@@ -590,14 +576,14 @@ fn build_srtp() {
     };
 
     // download from github
-    if !&out_dir().join("libsrtp").exists() {
+    if !out_dir().join("libsrtp").exists() {
         run_checked(
             Command::new("git")
                 .arg("clone")
                 .arg("-b")
                 .arg("v2.3.0")
                 .arg(git_url)
-                .current_dir(&out_dir()),
+                .current_dir(out_dir()),
             "git clone libsrtp",
         )
         .unwrap();
@@ -606,7 +592,7 @@ fn build_srtp() {
     println!("env: {:?}", env::vars());
 
     // build srtp
-    let mut cmake = cmake::Config::new(&out_dir().join("libsrtp"));
+    let mut cmake = cmake::Config::new(out_dir().join("libsrtp"));
     cmake
         .profile("Release")
         //.define("ENABLE_OPENSSL", "ON")
@@ -614,7 +600,7 @@ fn build_srtp() {
         // header; under GCC 10+ (default -fno-common) that collides at link
         // time ("multiple definition of `bit_string`"). Restore -fcommon.
         .cflag("-fcommon")
-        .out_dir(&out_dir().join("srtp-install"))
+        .out_dir(out_dir().join("srtp-install"))
         .register_dep("OPENSSL");
 
     cmake.build();
