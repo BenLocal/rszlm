@@ -607,3 +607,202 @@ fn shutdown_survives_a_full_queue_and_a_dropped_waiter() {
         next.shutdown().await.unwrap();
     });
 }
+
+#[test]
+fn direct_async_http_matches_limits_and_cancels() {
+    use crate::{AsyncEventOptions, EventAsyncExt};
+    use rszlm::event::EVENTS;
+
+    init_zlm();
+    let _guard = EVENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    block_on(async {
+        let (started, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        EVENTS
+            .write()
+            .unwrap()
+            .with_async_options(AsyncEventOptions {
+                max_concurrency: 1,
+                timeout: None,
+            })
+            .on_http_request_async(
+                |req| req.url().starts_with("/direct/"),
+                move |msg| {
+                    let started = started.clone();
+                    async move {
+                        tokio::task::yield_now().await;
+                        if msg.request.url == "/direct/wait" {
+                            started.send(()).unwrap();
+                            std::future::pending::<()>().await;
+                        }
+                        msg.responder.respond_string(200, &[], "direct-response");
+                    }
+                },
+            )
+            .unwrap();
+        let port = rszlm::server::http_server_start(0, false);
+        assert_ne!(port, 0);
+        let ping = send_raw_http_get(port, "/direct/ping").await;
+        assert!(
+            ping.contains("200") && ping.contains("direct-response"),
+            "{ping}"
+        );
+        let unmatched = send_raw_http_get(port, "/unmatched").await;
+        assert!(
+            !unmatched.contains("direct-response") && !unmatched.is_empty(),
+            "{unmatched}"
+        );
+
+        let pending = tokio::spawn(send_raw_http_get(port, "/direct/wait"));
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let overloaded = send_raw_http_get(port, "/direct/busy").await;
+        assert!(
+            overloaded.contains("internal handler dropped"),
+            "{overloaded}"
+        );
+        EVENTS.write().unwrap().clear_http_request();
+        let cancelled = pending.await.unwrap();
+        assert!(
+            cancelled.contains("internal handler dropped"),
+            "{cancelled}"
+        );
+
+        EVENTS
+            .write()
+            .unwrap()
+            .with_async_options(AsyncEventOptions {
+                timeout: Some(Duration::from_millis(20)),
+                ..Default::default()
+            })
+            .on_http_request_async(
+                |_| true,
+                |msg| async move {
+                    std::future::pending::<()>().await;
+                    msg.responder.respond_string(200, &[], "unreachable");
+                },
+            )
+            .unwrap();
+        let expired = send_raw_http_get(port, "/direct/timeout").await;
+        EVENTS.write().unwrap().clear_http_request();
+        assert!(expired.contains("internal handler dropped"), "{expired}");
+    });
+}
+
+#[test]
+fn direct_async_log_uses_registration_runtime_and_excludes_actor() {
+    use crate::{AsyncEventOptions, EventAsyncExt, EventRegistrationError};
+    use rszlm::event::EVENTS;
+
+    init_zlm();
+    let _guard = EVENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        EVENTS.write().unwrap().on_log_async(|_| async {}),
+        Err(EventRegistrationError::NoRuntime)
+    );
+    block_on(async {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        EVENTS
+            .write()
+            .unwrap()
+            .on_log_async(move |msg| {
+                let tx = tx.clone();
+                async move {
+                    if msg.message.contains("direct_async_probe") {
+                        tokio::task::yield_now().await;
+                        let _ = tx.send(thread::current().id());
+                    }
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            EVENTS
+                .write()
+                .unwrap()
+                .with_async_options(AsyncEventOptions {
+                    max_concurrency: 0,
+                    ..Default::default()
+                })
+                .on_log_async(|_| async {}),
+            Err(EventRegistrationError::InvalidConcurrency)
+        );
+        assert!(matches!(
+            ZlmRuntime::start(RuntimeConfig::default()),
+            Err(ActionError::AlreadyRunning)
+        ));
+        log_printf(
+            2,
+            file!(),
+            "async_test",
+            line!() as i32,
+            "direct_async_probe",
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap(),
+            Some(thread::current().id())
+        );
+        EVENTS.write().unwrap().clear_log();
+        let rt = ZlmRuntime::start(RuntimeConfig {
+            stop_servers_on_shutdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            EVENTS.write().unwrap().on_log_async(|_| async {}),
+            Err(EventRegistrationError::ActorActive)
+        );
+        rt.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn direct_media_snapshots_survive_callback_and_source_drop() {
+    use crate::{event::MediaChangedEvent, EventAsyncExt};
+    use rszlm::event::EVENTS;
+    init_zlm();
+    let _guard = EVENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    block_on(async {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        EVENTS
+            .write()
+            .unwrap()
+            .on_media_changed_async(move |event| {
+                let tx = tx.clone();
+                async move {
+                    tokio::task::yield_now().await;
+                    let src = match &event {
+                        MediaChangedEvent::Regist(s) | MediaChangedEvent::UnRegist(s) => s,
+                    };
+                    if src.stream == "direct_snap" && src.schema == "rtsp" {
+                        let _ = tx.send(event);
+                    }
+                }
+            })
+            .unwrap();
+
+        let media = Media::new_with_default_vhost("direct", "direct_snap", 0.0, false, false);
+        assert!(media.init_video(CodecId::H264, 16, 16, 25.0, 0));
+        media.init_complete();
+        assert!(media.input_h264(H264_SPS, 0, 0));
+        assert!(media.input_h264(H264_PPS, 0, 0));
+        assert!(media.input_h264(H264_IDR, 0, 0));
+        assert!(media.input_h264(H264_IDR, 40, 40));
+        let registered = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        drop(media);
+        let removed = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        EVENTS.write().unwrap().clear_media_changed();
+        assert!(
+            matches!(registered, Some(MediaChangedEvent::Regist(s)) if !s.origin_type_str.is_empty())
+        );
+        assert!(
+            matches!(removed, Some(MediaChangedEvent::UnRegist(s)) if s.app == "direct" && s.origin_type_str.is_empty())
+        );
+    });
+}

@@ -13,7 +13,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc,
     },
 };
@@ -44,11 +44,13 @@ use rszlm::{
     DEFAULT_VHOST,
 };
 
-use crate::async_api::{self, AsyncError};
-
-static RUNTIME_ACTIVE: AtomicBool = AtomicBool::new(false);
+use crate::{
+    async_api::{self, AsyncError},
+    event::EVENT_OWNERS,
+};
 
 struct ActiveRuntimeGuard {
+    _owner: tokio::sync::OwnedRwLockWriteGuard<()>,
     stop_servers: bool,
     owns_hooks: bool,
 }
@@ -64,7 +66,6 @@ impl Drop for ActiveRuntimeGuard {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear_all();
         }
-        RUNTIME_ACTIVE.store(false, Ordering::SeqCst);
     }
 }
 
@@ -146,7 +147,7 @@ impl fmt::Display for PusherKey {
 /// Error returned by [`ZlmRuntime`] and [`ZlmHandle`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionError {
-    /// Another [`ZlmRuntime`] is already active in this process.
+    /// Another [`ZlmRuntime`] or direct async event subscription is active.
     AlreadyRunning,
     /// The actor task has stopped or its channel closed.
     RuntimeClosed,
@@ -168,7 +169,10 @@ impl fmt::Display for ActionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ActionError::AlreadyRunning => {
-                write!(f, "a ZlmRuntime instance is already active in this process")
+                write!(
+                    f,
+                    "global events are already in use by ZlmRuntime or async subscriptions"
+                )
             }
             ActionError::RuntimeClosed => write!(f, "ZlmRuntime actor is closed"),
             ActionError::QueueFull => write!(f, "ZlmRuntime action queue is full"),
@@ -871,13 +875,10 @@ impl ZlmRuntime {
     /// Initializes ZLMediaKit, installs hooks before binding listeners, then
     /// spawns the actor task on the current Tokio runtime.
     pub fn start(config: RuntimeConfig) -> Result<Self, ActionError> {
-        if RUNTIME_ACTIVE
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err(ActionError::AlreadyRunning);
-        }
         let mut guard = ActiveRuntimeGuard {
+            _owner: Arc::clone(&EVENT_OWNERS)
+                .try_write_owned()
+                .map_err(|_| ActionError::AlreadyRunning)?,
             stop_servers: false,
             owns_hooks: false,
         };
@@ -1882,6 +1883,7 @@ mod tests {
             dropped_events: Arc::default(),
             operations: Operations::new(1),
             _guard: ActiveRuntimeGuard {
+                _owner: Arc::clone(&EVENT_OWNERS).try_write_owned().unwrap(),
                 owns_hooks: false,
                 stop_servers: false,
             },

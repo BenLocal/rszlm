@@ -1,5 +1,8 @@
 pub mod action;
 pub mod async_api;
+pub mod event;
+
+pub use event::{AsyncEventOptions, EventAsyncExt, EventRegistrationError};
 
 pub use rszlm;
 

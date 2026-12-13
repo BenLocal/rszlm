@@ -6,7 +6,7 @@ ZLMediaKit rust api
 
 - `rszlm-sys/`：ZLMediaKit C API 的底层 FFI 与 bindgen 封装
 - `rszlm/`：核心同步与事件回调安全封装 crate
-- `rszlm-tokio-async/`：基于 Tokio 的异步封装（`async_api`）与单 Actor 运行时（`action`）
+- `rszlm-tokio-async/`：基于 Tokio 的异步封装（`async_api`）、异步事件（`event`）与单 Actor 运行时（`action`）
 - `examples/*`：`tokio-async`、`server`、`mp4`、`rtp`、`gst` 示例程序
 
 ## 构建说明
@@ -92,14 +92,17 @@ cargo test -p rszlm-tokio-async --lib --features webrtc
 rszlm-tokio-async = { version = "0.2" }
 ```
 
-该 crate 提供两层异步接口：
+该 crate 提供三种异步接口。
 
 1. **`rszlm_tokio_async::async_api`**
    - 一次性回调 `Future` 封装：`get_statistic`、`spawn_on_thread`、`spawn_on_thread_delay`、`http_request`、`http_download`、`media_start_send_rtp`、`rtp_server_connect`，以及 `webrtc` feature 下的 `get_answer_sdp`、`add_room_keeper`、`del_room_keeper`、`get_proxy_player_info`。
    - `get_proxy_player_info` 在进程内串行查询，避免不同播放器的结果错配。取消等待后，已提交的查询仍会保留播放器，直到原生回调返回。
    - 有界非阻塞帧流：`FrameStream`，通过 `try_send` 从媒体回调中转发解码帧。
 
-2. **`rszlm_tokio_async::action`**
+2. **`rszlm_tokio_async::event`**
+   - 引入 `EventAsyncExt` 后可在全局 `EVENTS` 上直接注册异步处理器。适合自行管理 ZLM 服务、只需要异步处理事件的应用。
+
+3. **`rszlm_tokio_async::action`**
    - 单 Actor 运行时 `ZlmRuntime` / `ZlmHandle` / `ZlmAction` / `ZlmEvent`，在运行时内部统一管理 `ProxyPlayer`、`Pusher` 与 `RtpServer` 实例生命周期。
    - 运行时先注册钩子，再启动监听。绑定失败时恢复原有钩子。若本次启动已成功打开其他监听，回滚会调用全局 `stop_all_server()`，即使 `stop_servers_on_shutdown = false` 也会停止同一进程中的其他 ZLM 服务。共享进程可在外部管理监听，保持 `servers` 为空。
    - 取消 `start_proxy`、`start_pusher` 或 `open_rtp_server` 的等待后，Actor 会跳过尚未开始的创建，并在成功结果无法送达时释放新资源。结果已成功发送后，资源需由调用方显式停止或随运行时释放。
@@ -109,6 +112,45 @@ rszlm-tokio-async = { version = "0.2" }
    - `ZlmRuntime::shutdown()` 调用时立即发出独立的关闭信号，丢弃返回的 Future 也不会撤销关闭。Actor 优先处理关闭信号，未执行的排队命令会被丢弃。使用 `.await` 等待子任务取消和资源清理完成。若 Actor 被取消或发生 panic，运行时会清理全局回调并按配置停止服务，调用方会收到 `ActionError::ActorFailed`。
    - ZLMediaKit 全局事件（`ZlmEvent`）与高频日志（`LogMessage`）拆分到独立通道，均在 C 回调中通过非阻塞 `try_send` 投递。
    - 鉴权与 HTTP 钩子携带 `Send` 的 `Owned*Invoker` 应答器，可移入 `tokio::spawn` 异步处理；若业务未显式回复即丢弃，`Drop` 时会自动回复默认拒绝或错误状态码，避免请求挂起。
+
+### 直接注册异步事件
+
+初始化 ZLM 后，在开启了计时器的 Tokio 运行时内注册回调。以下函数接管 `/ping`，并在有媒体注册时输出流名称。
+
+```rust
+use rszlm_tokio_async::{
+    event::MediaChangedEvent, rszlm::event::EVENTS,
+    AsyncEventOptions, EventAsyncExt, EventRegistrationError,
+};
+use std::time::Duration;
+
+async fn install_events() -> Result<(), EventRegistrationError> {
+    let mut events = EVENTS.write().unwrap();
+    events.on_media_changed_async(|event| async move {
+        if let MediaChangedEvent::Regist(src) = event {
+            println!("{}/{} registered", src.app, src.stream);
+        }
+    })?;
+    events.with_async_options(AsyncEventOptions {
+        max_concurrency: 32,
+        timeout: Some(Duration::from_secs(3)),
+    }).on_http_request_async(
+        |req| req.url() == "/ping",
+        |msg| async move {
+            tokio::task::yield_now().await;
+            msg.responder.respond_string(200, &[], "pong");
+        },
+    )
+}
+```
+
+- 每个处理器默认最多并发 64 个任务，超时 10 秒。设置 `timeout: None` 可关闭超时。达到上限时丢弃新通知，不阻塞 ZLM 线程。处理器的完成顺序不保证与事件顺序相同。
+- HTTP 匹配函数在原生线程同步执行，返回 `false` 时请求交回 ZLM。`on_media_not_found_async(close, handler)` 同步返回 `close`。路径改写仍使用同步的 `on_http_before_access`。
+- 播放、推流、HTTP、RTSP 和 Shell 鉴权回调会收到拥有所有权的 `responder`。超时、取消或并发已满时，未应答的对象被释放并触发各自的默认回复，例如 HTTP 500。超时和取消依赖任务让出执行权，处理器应避免阻塞。
+- 同一事件只保留最后注册的处理器。替换处理器、调用对应的 `clear_*` 或 `clear_all()` 会通知旧任务取消。不要跨 `.await` 持有 `EVENTS` 锁。
+- 直接异步订阅和 `ZlmRuntime` 互斥。启动 Actor 前先清除直接异步订阅，切回直接订阅前先等待 Actor 关闭。关闭 Tokio 运行时前也应清除对应订阅。
+
+### Actor 运行时
 
 基本用法（完整示例见 [examples/server/src/main.rs](examples/server/src/main.rs)）：
 
